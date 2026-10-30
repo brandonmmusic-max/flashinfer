@@ -16,20 +16,24 @@ def pre_reference(
     hc_eps: float,
     sinkhorn_iters: int,
     y_dtype: torch.dtype | None = None,
+    dtype: torch.dtype = torch.float32,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    flat = residual.flatten(1).float()
-    mixes = F.linear(flat, fn) * torch.rsqrt(
+    flat = residual.flatten(1).to(dtype)
+    fn_cast = fn.to(dtype)
+    scale_cast = scale.to(dtype)
+    bias_cast = bias.to(dtype)
+    mixes = F.linear(flat, fn_cast) * torch.rsqrt(
         flat.square().mean(dim=-1, keepdim=True) + rms_eps
     )
-    pre = torch.sigmoid(mixes[:, :4] * scale[0] + bias[:4]) + hc_eps
-    post = 2 * torch.sigmoid(mixes[:, 4:8] * scale[1] + bias[4:8])
-    comb = mixes[:, 8:].view(-1, 4, 4) * scale[2] + bias[8:].view(4, 4)
+    pre = torch.sigmoid(mixes[:, :4] * scale_cast[0] + bias_cast[:4]) + hc_eps
+    post = 2 * torch.sigmoid(mixes[:, 4:8] * scale_cast[1] + bias_cast[4:8])
+    comb = mixes[:, 8:].view(-1, 4, 4) * scale_cast[2] + bias_cast[8:].view(4, 4)
     comb = torch.softmax(comb, dim=-1) + hc_eps
     comb = comb / (comb.sum(dim=-2, keepdim=True) + hc_eps)
     for _ in range(sinkhorn_iters - 1):
         comb = comb / (comb.sum(dim=-1, keepdim=True) + hc_eps)
         comb = comb / (comb.sum(dim=-2, keepdim=True) + hc_eps)
-    y = (pre.unsqueeze(-1) * residual.float()).sum(dim=1)
+    y = (pre.unsqueeze(-1) * residual.to(dtype)).sum(dim=1)
     y = y.to(residual.dtype if y_dtype is None else y_dtype)
     return y, post, comb
 
