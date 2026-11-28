@@ -372,9 +372,12 @@ def _parameters(query, device):
         # Large-N prefill projections (M >= 24, N >= 8192, K >= 1024) expose
         # compact tk=128 TMA configs alongside torch; smaller shapes prune the
         # legacy tk=64 prefill kernel outside audit. Likewise, for
-        # small-M decode shapes (M <= 16, N <= 4096) where single-launch
-        # TC-GEMV is eligible, hot-L2 benchmarking over-favors cuBLASLt
-        # two-kernel split-K which is slower in cold DRAM across 93 layers.
+        # small-M decode shapes (M <= 16, weight_bytes <= 128 MiB L2) where
+        # single-launch TC-GEMV is eligible, hot-L2 benchmarking over-favors
+        # cuBLASLt two-kernel split-K which is slower in cold DRAM across
+        # model layers (e.g., N=8192/12288/12448 projections fit in L2 when
+        # raced in isolation but stream from DRAM in live decode). Weights
+        # exceeding L2 (>128 MiB, e.g., lm_head) already race cold-DRAM.
         # At M >= 17 cuBLASLt TMA beats TC-GEMV even in cold DRAM.
         # Similarly, on >=128-SM GPUs, DRAM-bound weights (>=1 MiB) need at
         # least 96 CTAs to hide GDDR7 latency; hot-L2 tuning otherwise picks
@@ -400,7 +403,7 @@ def _parameters(query, device):
                     choice["backend"] == "torch"
                     and _tc_eligible(query)
                     and query.max_rows <= 16
-                    and query.out_features <= 4096
+                    and weight_bytes <= (128 << 20)
                 )
                 and not (
                     choice["backend"] == "tc"
@@ -455,7 +458,7 @@ TUNING = TuningContract(
             when=FrozenMapping({"backend": "prefill"}),
         ),
     ),
-    candidate_contract_version=21,
+    candidate_contract_version=22,
     parameters=_parameters,
     materialize=lambda query, device, choice: GemvConfig(**dict(choice)),
 )
