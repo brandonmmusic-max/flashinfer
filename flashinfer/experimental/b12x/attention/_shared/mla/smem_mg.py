@@ -270,7 +270,17 @@ def make_smem_layout_mg(
 
     w_head_sc_off = off
     w_head_sc_stride = hpb
-    w_head_sc_group_bytes = n_v_chunks * hpb * 4
+    if (
+        not bf16_qk
+        and traits.model_type == ModelType.GLM_NEXT
+        and traits.scale_format == ScaleFormat.ARBITRARY_FP32
+        and traits.nt_per_warp_xv == 2
+    ):
+        # Lock-free per-warp packed BF16x2 absmax scratch: [g, vc, gid ^ vc, warp_id] u32
+        # (8 warps * 4 B = 32 B per (g, vc, gid) for conflict-free LDS.128).
+        w_head_sc_group_bytes = n_v_chunks * hpb * _MATH_WARPS * 2
+    else:
+        w_head_sc_group_bytes = n_v_chunks * hpb * 4
     w_head_sc_bytes = mg_n_hg * w_head_sc_group_bytes
     off = w_head_sc_off + w_head_sc_bytes
 
