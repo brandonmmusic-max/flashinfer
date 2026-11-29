@@ -288,11 +288,19 @@ def make_smem_layout_mg(
     w_fp8_stride = bi + _W_FP8_PAD
     w_fp8_group_bytes = hpb * w_fp8_stride
     w_fp8_parity_bytes = mg_n_hg * w_fp8_group_bytes
-    w_fp8_bufs = (
-        4
-        if (is_glm and traits.scale_format == ScaleFormat.ARBITRARY_FP32)
-        else _W_FP8_BUF_COUNT
-    )
+    if (
+        not bf16_qk
+        and traits.model_type == ModelType.GLM_NEXT
+        and traits.scale_format == ScaleFormat.ARBITRARY_FP32
+        and mg_n_hg == 1
+    ):
+        # Single-head-group GLM_NEXT stages all four FP16 V-chunks simultaneously
+        # (4 * 2,304 B = 9,216 B <= 10,240 B) to eliminate inter-pair barriers.
+        w_fp8_bufs = 8
+    elif is_glm and traits.scale_format == ScaleFormat.ARBITRARY_FP32:
+        w_fp8_bufs = 4
+    else:
+        w_fp8_bufs = _W_FP8_BUF_COUNT
     off = w_fp8_off + w_fp8_parity_bytes * w_fp8_bufs
 
     if alias_qrope:
