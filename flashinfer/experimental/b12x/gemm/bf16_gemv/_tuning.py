@@ -213,7 +213,7 @@ def _tc_split_k_candidates(query, device=None):
     if n_blocks >= 32:
         cands.append(1)
     min_ctas = 16 if n_blocks < 8 else 32
-    if n_blocks < 256:
+    if n_blocks <= 256:
         for sk in TC_SPLIT_K_VALUES:
             if sk == 1:
                 continue
@@ -333,6 +333,22 @@ def _parameters(query, device):
         )
         else 0
     )
+    # On high-SM GPUs (>=128 SMs), a split_k whose grid barely spills past one
+    # full SM wave (e.g., 24 * 8 = 192 CTAs on 188 SMs -> 4-CTA wave-2 tail)
+    # suffers tail-wave latency and lower warp utilization when a clean 1-wave
+    # split_k (e.g., 24 * 5 = 120 CTAs, 8 warps/CTA) is available.
+    sparse_wave2_max_ctas = (
+        (device.sm_count * 5) // 4
+        if (
+            device is not None
+            and device.sm_count >= 128
+            and any(
+                min_dram_ctas <= n_blocks * sk <= device.sm_count
+                for sk in tc_splits
+            )
+        )
+        else 0
+    )
 
     prefill_large = (
         query.max_rows >= 24
@@ -363,6 +379,9 @@ def _parameters(query, device):
         # Similarly, on >=128-SM GPUs, DRAM-bound weights (>=1 MiB) need at
         # least 96 CTAs to hide GDDR7 latency; hot-L2 tuning otherwise picks
         # under-occupied split_k (e.g. 48 CTAs for router N=384).
+        # Conversely, when n_blocks >= 96 (N >= 1536), split_k=1 already fills
+        # DRAM bandwidth in a single kernel launch without atomic partial
+        # reduction traffic, which hot-L2 tuning can otherwise lose to split_k>1.
         efficiency_predicates=(
             lambda choice: (
                 (choice["backend"] != "mma" or _mma_preferred(query))
@@ -385,8 +404,20 @@ def _parameters(query, device):
                 )
                 and not (
                     choice["backend"] == "tc"
+                    and n_blocks >= 96
+                    and choice["split_k"] > 1
+                )
+                and not (
+                    choice["backend"] == "tc"
                     and min_dram_ctas > 0
                     and n_blocks * choice["split_k"] < min_dram_ctas
+                )
+                and not (
+                    choice["backend"] == "tc"
+                    and sparse_wave2_max_ctas > 0
+                    and device.sm_count
+                    < n_blocks * choice["split_k"]
+                    < sparse_wave2_max_ctas
                 )
             ),
         ),
