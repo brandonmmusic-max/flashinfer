@@ -20,6 +20,8 @@ _KV_BUF_COUNT = 2
 _W_FP8_BUF_COUNT = 2
 _MATH_WARPS = 8
 _W_FP8_PAD = 16
+# full[0..kv_bufs-1] + empty[0..kv_bufs-1] mbarriers (8 bytes each).
+_MBAR_BYTES = _KV_BUF_COUNT * 2 * 8
 
 
 def _align_up(value: int, alignment: int) -> int:
@@ -256,7 +258,7 @@ def make_smem_layout_mg(
 
     off = _align_up(off, 16)
     mbar_off = off
-    mbar_bytes = _align_up(bufs * 8, 16)
+    mbar_bytes = _align_up(bufs * 2 * 8, 16)
     off = mbar_off + mbar_bytes
 
     reduce_off = off
