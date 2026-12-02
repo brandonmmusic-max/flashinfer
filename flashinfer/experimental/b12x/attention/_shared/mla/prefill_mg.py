@@ -5456,6 +5456,7 @@ def _pv_one_vc_cross_glm_next_mg2(
             )
         else:
             if cutlass.const_expr(arrive_empty_on_last_k16):
+                cute.arch.fence_view_async_shared()
                 cute.arch.mbarrier_arrive(empty_mbar_ptr)
             r0_nxt, r1_nxt = r0_cur, r1_cur
         xv0_0_0, xv0_0_1, xv0_0_2, xv0_0_3 = _mma_m16n8k16_f32_f16(
@@ -8030,6 +8031,7 @@ class UnifiedPrefillMGKernel:
                             swa=True,
                             n_hg=n_hg,
                         )
+                        cute.arch.fence_view_async_shared()
                         if cutlass.const_expr(hybrid_dsv41_kv):
                             cute.arch.barrier(
                                 barrier_id=1, number_of_threads=self.block_threads
@@ -8183,6 +8185,7 @@ class UnifiedPrefillMGKernel:
                                     n_hg=n_hg,
                                 )
                                 # Release cur_slot immediately for IO tile t+3.
+                                cute.arch.fence_view_async_shared()
                                 cute.arch.mbarrier_arrive(
                                     mbar_base + Int32(5) + cur_slot
                                 )
@@ -9604,7 +9607,9 @@ def _sparse_mla_prefill_mg_flat_launch(
         # simultaneous W staging (4 V-chunks x 2 buffers) with 3 BARs/tile on
         # mg1, early empty-mbarrier release on final V unpack, and 240/24
         # math/IO register budgets).
-        8,
+        # v9: fence generic-proxy SMEM reads against async cp.async.bulk
+        # overwrites via fence_view_async_shared before every consumer release.
+        9,
         key_field(
             "latent_scale_identity",
             int(float(latent_scale) == 1.0 or bool(latent_scale_per_token)),
