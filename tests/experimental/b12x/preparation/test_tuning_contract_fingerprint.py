@@ -49,6 +49,34 @@ def test_every_registered_contract_has_deterministic_source_fingerprint():
         assert replace(contract).source_fingerprint == first
 
 
+def test_pcie_collective_tuning_contract_source_fingerprint_covers_providers():
+    import b12x
+    from b12x.comm.pcie import _collective_tuning, _preparation
+
+    contract = _collective_tuning.TUNING
+    first = contract.source_fingerprint
+    assert isinstance(first, str) and len(first) == 64
+    assert int(first, 16) >= 0
+    assert replace(contract).source_fingerprint == first
+
+    root = Path(b12x.__file__).resolve().parent
+    deps = SourceDependencies(root)
+    closure = dict(
+        deps.closure(
+            "b12x.comm.pcie._preparation",
+            Path(_preparation.__file__).resolve(),
+        )
+    )
+    for provider in (
+        "b12x.comm.pcie._oneshot_preparation",
+        "b12x.comm.pcie._dma_preparation",
+        "b12x.comm.pcie._twoshot_preparation",
+        "b12x.comm.pcie._dcp_preparation",
+        "b12x.comm.pcie._owner_preparation",
+    ):
+        assert provider in closure
+
+
 def test_source_dependencies_ast_fingerprint_ignores_comments_and_catches_code(
     tmp_path,
 ):
