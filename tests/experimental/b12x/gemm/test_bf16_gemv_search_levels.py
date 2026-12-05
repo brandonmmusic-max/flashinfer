@@ -117,6 +117,26 @@ def test_audit_restores_small_projection_backends_and_preserves_pins():
         ],
         ("tc", {"max_rows": TC_MAX_ROWS + 1}),
         ("tc", {"max_rows": 8, "in_features": 65}),
+        ("tc", {"max_rows": 8, "in_features": 65, "bias_dtype": "bfloat16"}),
+        ("tc", {"max_rows": 8, "in_features": 65, "bias_dtype": "float32"}),
+        (
+            "tc",
+            {
+                "max_rows": 8,
+                "in_features": 16,
+                "out_features": 1024,
+                "bias_dtype": "bfloat16",
+            },
+        ),
+        (
+            "tc",
+            {
+                "max_rows": 8,
+                "in_features": 16,
+                "out_features": 1024,
+                "bias_dtype": "float32",
+            },
+        ),
         ("tc", {"max_rows": 8, "source_dtype": "float32"}),
         ("tc", {"max_rows": 8, "weight_dtype": "float32"}),
         *[
@@ -620,8 +640,10 @@ def test_low_sm_and_none_default_membership_fp32_output_and_unaligned_output():
 @pytest.mark.parametrize(
     "changes",
     [
-        {"bias_dtype": "bfloat16"},
-        {"bias_dtype": "float32"},
+        {"in_features": 16, "out_features": 1024, "bias_dtype": "bfloat16"},
+        {"in_features": 16, "out_features": 1024, "bias_dtype": "float32"},
+        {"in_features": 65, "bias_dtype": "bfloat16"},
+        {"in_features": 65, "bias_dtype": "float32"},
         {"output_contiguous": False},
         {"source_contiguous": False},
         {"weight_contiguous": False},
@@ -637,11 +659,13 @@ def test_non_tc_eligible_default_membership_at_mid_rows(changes):
     for device in (gb10, pro5000, None, stub):
         for n, k in ((384, 5120), (512, 2560), (4096, 2560)):
             q = replace(
-                query(),
-                max_rows=12,
-                in_features=k,
-                out_features=n,
-                autotune_effort="default",
+                replace(
+                    query(),
+                    max_rows=12,
+                    in_features=k,
+                    out_features=n,
+                    autotune_effort="default",
+                ),
                 **changes,
             )
             assert not _tc_eligible(q)
@@ -693,3 +717,149 @@ def test_hyperconnection_gate_non_sm12x_default_stays_in_space():
                     assert default.implementation == "tc"
                     assert default in selected
                     assert all(c.implementation != "torch" for c in selected)
+
+
+@pytest.mark.parametrize("bias_dtype", ["bfloat16", "float32"])
+@pytest.mark.parametrize("output_dtype", ["bfloat16", "float32"])
+def test_tensor_core_accepts_bias_on_cpu(bias_dtype, output_dtype):
+    q = replace(
+        query(),
+        max_rows=8,
+        in_features=1024,
+        out_features=256,
+        bias_dtype=bias_dtype,
+        output_dtype=output_dtype,
+    )
+    for sk in _tc_split_k_candidates(q):
+        cfg = GemvConfig(backend="tc", split_k=sk)
+        TUNING.validate_config(q, cfg, None)
+        assert cfg in choices(q)
+    with pytest.raises(ValueError, match="split_k"):
+        TUNING.validate_config(q, GemvConfig(backend="tc", split_k=True), None)
+
+
+def test_tensor_core_accepts_small_k16_n64_on_cpu():
+    q = replace(
+        query(),
+        max_rows=32,
+        in_features=16,
+        out_features=1024,
+        output_dtype="bfloat16",
+        bias_dtype=None,
+    )
+    cfg = GemvConfig(backend="tc", split_k=1)
+    TUNING.validate_config(q, cfg, None)
+    assert cfg in choices(q)
+
+    with pytest.raises(ValueError, match="split_k"):
+        TUNING.validate_config(q, GemvConfig(backend="tc", split_k=True), None)
+    with pytest.raises(ValueError, match="split_k"):
+        TUNING.validate_config(q, GemvConfig(backend="tc", split_k=2), None)
+
+    bad_n = replace(q, out_features=32)
+    with pytest.raises(ValueError, match="ineligible"):
+        TUNING.validate_config(bad_n, cfg, None)
+    assert cfg not in choices(bad_n)
+
+    bad_bias = replace(q, bias_dtype="bfloat16")
+    with pytest.raises(ValueError, match="ineligible"):
+        TUNING.validate_config(bad_bias, cfg, None)
+    assert cfg not in choices(bad_bias)
+
+
+def test_biased_tc_default_membership_across_devices():
+    devices = (
+        None,
+        DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10"),
+        SimpleNamespace(compute_capability=(10, 3)),
+        DeviceIdentity("nvidia", (10, 3), 148, "NVIDIA B300"),
+        DeviceIdentity("nvidia", (12, 0), 110, "RTX PRO 5000 Blackwell"),
+        DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell"),
+    )
+    for device in devices:
+        for bias_dtype in ("bfloat16", "float32"):
+            for output_dtype in ("bfloat16", "float32"):
+                for n, k in ((384, 5120), (512, 2560), (4096, 2560)):
+                    for rows in (1, 8, 9, 12, 16, 17):
+                        q = replace(
+                            query(),
+                            max_rows=rows,
+                            in_features=k,
+                            out_features=n,
+                            bias_dtype=bias_dtype,
+                            output_dtype=output_dtype,
+                            autotune_effort="default",
+                        )
+                        default = TUNING.default_config(q, device)
+                        TUNING.validate_config(q, default, device)
+                        space = TUNING.parameter_space(q, device)
+                        space.validate(TUNING.config_payload(default))
+                        selected = {c for _, c in TUNING.choices(q, device)}
+                        off_selected = {
+                            c
+                            for _, c in TUNING.choices(
+                                replace(q, autotune_effort="off"), device
+                            )
+                        }
+                        audit_selected = {
+                            c
+                            for _, c in TUNING.choices(
+                                replace(q, autotune_effort="audit"), device
+                            )
+                        }
+                        assert default in selected
+                        assert off_selected == {default}
+                        assert selected <= audit_selected
+                        if rows <= 16:
+                            assert GemvConfig(backend="torch") not in selected
+                        if 9 <= rows <= 16:
+                            assert default.backend == "tc"
+
+
+def test_small_k16_default_membership_across_devices():
+    devices = (
+        None,
+        DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10"),
+        SimpleNamespace(compute_capability=(10, 3)),
+        DeviceIdentity("nvidia", (10, 3), 148, "NVIDIA B300"),
+        DeviceIdentity("nvidia", (12, 0), 110, "RTX PRO 5000 Blackwell"),
+        DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell"),
+    )
+    for device in devices:
+        for n in (64, 512, 1024, 4096, 8192):
+            for rows in (1, 8, 9, 12, 16, 32):
+                q = replace(
+                    query(),
+                    max_rows=rows,
+                    in_features=16,
+                    out_features=n,
+                    output_dtype="bfloat16",
+                    bias_dtype=None,
+                    autotune_effort="default",
+                )
+                assert _tc_split_k_candidates(q, device) == (1,)
+                default = TUNING.default_config(q, device)
+                TUNING.validate_config(q, default, device)
+                space = TUNING.parameter_space(q, device)
+                space.validate(TUNING.config_payload(default))
+                selected = {c for _, c in TUNING.choices(q, device)}
+                off_selected = {
+                    c
+                    for _, c in TUNING.choices(
+                        replace(q, autotune_effort="off"), device
+                    )
+                }
+                audit_selected = {
+                    c
+                    for _, c in TUNING.choices(
+                        replace(q, autotune_effort="audit"), device
+                    )
+                }
+                assert default in selected
+                assert off_selected == {default}
+                assert selected <= audit_selected
+                assert GemvConfig(backend="tc", split_k=1) in selected
+                if rows <= 16 and n <= 4096:
+                    assert GemvConfig(backend="torch") not in selected
+                if 9 <= rows <= 16 and n <= 4096:
+                    assert default == GemvConfig(backend="tc", split_k=1)
