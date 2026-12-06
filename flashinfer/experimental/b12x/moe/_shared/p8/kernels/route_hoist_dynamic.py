@@ -2743,8 +2743,16 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
         elif self.p8_fc1_tile_n != 128:
             from b12x.moe._shared.p8.kernels.p8_narrow_fc1 import P8NarrowFC1Kernel
 
+            if (
+                self.p8_per_expert_rates
+                or type(self.trellis_layout_rate) is not int
+                or self.trellis_layout_rate not in (3, 4, 5)
+            ):
+                raise ValueError(
+                    "P8 narrow FC1 supports uniform K3, K4, or K5 streams only"
+                )
             self.materialized_phase1_kernel = P8NarrowFC1Kernel(
-                self.p8_fc1_tile_n, trellis_bits=trellis_bits
+                self.p8_fc1_tile_n, trellis_bits=self.trellis_layout_rate
             )
         if self.p8_small_m and self.p8_scale_sandwich:
             # Constructor invariant for the exact M1 boundary.  Keep this

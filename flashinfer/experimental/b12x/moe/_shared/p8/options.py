@@ -1,24 +1,20 @@
 """Construction options of the in-tree P8 runtime (:class:`P8NativeTPMoE`).
 
-The runtime resolves every kernel, schedule and storage choice once, when it is
-constructed. In the serving image it read part of them from the process
-environment (``B12X_P8_*``, plus ``GLM53_P8_*`` fallbacks for three FC1/grid
-options); here all of them are fields of one immutable options object, so a
-runtime's behavior is fully described by its arguments.
+The runtime resolves every kernel, schedule, and storage choice once at
+construction from one immutable :class:`P8RuntimeOptions` object without
+reading process environment variables.
 
-The defaults are the GLM-5.3 Flash serving configuration:
-``B12X_P8_DOWN_REMAINDER=rp2``, ``B12X_P8_DOWN_REMAINDER_PHASES=both``,
-``B12X_P8_EPI_PAR=1``, ``B12X_P8_RP2_DIRECT_MAX_TOKENS=16``,
-``B12X_P8_RP2_SKIP_INPUT_CLEAR=1`` and the constructor options
+:data:`GLM53_SERVING_OPTIONS` and :data:`GLM53_PER_EXPERT_SERVING_OPTIONS`
+declare the GLM-5.3 Flash serving defaults (``down_remainder="rp2"``,
+``down_remainder_phases="both"``, ``epi_par=True``,
+``rp2_direct_max_tokens=16``, ``rp2_skip_input_clear=True``,
 ``small_m_scheduler=True``, ``fc1_tile_n=128``, ``prefill_chunk_tokens=0``,
-``grid_policy=True``, ``fc1_broadcast_a=True``.
-Every other field keeps the runtime's own constructor default.
+``grid_policy=True``, and ``fc1_broadcast_a=True``).
 
 The launch geometry (direct and grouped tile, carrier stride, FC1 pipeline
-depth and warp count) is not an option: it is the per-call
+depth, and warp count) is not an option: it is the per-call
 :class:`b12x.moe._shared.p8.launch.P8LaunchConfig` a prepared plan races, whose
-serving value reproduces the GLM-5.3 Flash defaults. A call names one; a
-runtime's own geometry is that serving value.
+serving value reproduces the GLM-5.3 Flash defaults.
 
 The resident-grid cap has one meaning per owner. ``grid_policy`` is what a
 launch configuration's ``mac=0`` selects: the measured per-row-count capacity.
@@ -40,10 +36,10 @@ __all__ = [
     "GLM53_PER_EXPERT_SERVING_OPTIONS",
 ]
 
-#: ``down_remainder`` values and the ``B12X_P8_DOWN_REMAINDER`` value each
-#: replaces: ``"none"`` (unset), ``"dx2"`` (``1``: two-term carrier at the
-#: FC2 input), ``"rp"`` (row-packed remainder at the down hop of the direct
-#: kernels), ``"rp2"`` (row-packed remainder at both hops).
+#: Supported ``down_remainder`` modes: ``"none"`` (disabled), ``"dx2"``
+#: (two-term carrier at the FC2 input), ``"rp"`` (row-packed remainder at the
+#: down hop of the direct kernels), and ``"rp2"`` (row-packed remainder at both
+#: hops).
 DOWN_REMAINDER_MODES = ("none", "dx2", "rp", "rp2")
 _PHASES = ("both", "fc1", "fc2")
 
@@ -52,27 +48,24 @@ _PHASES = ("both", "fc1", "fc2")
 class P8RuntimeOptions:
     """Every behavior setting of the P8 runtime; the defaults are the serving configuration."""
 
-    #: Down-hop remainder carrier (was ``B12X_P8_DOWN_REMAINDER``).
+    #: Down-hop remainder carrier mode.
     down_remainder: str = "rp2"
-    #: Diagnostic split of the ``"dx2"`` carrier (was
-    #: ``B12X_P8_DOWN_REMAINDER_PHASES``); read only with ``"dx2"``.
+    #: Phase selection for the ``"dx2"`` carrier; read only with ``"dx2"``.
     down_remainder_phases: str = "both"
-    #: Largest token count kept on the direct RP2 kernels (was
-    #: ``B12X_P8_RP2_DIRECT_MAX_TOKENS``); 16 is the floor.
+    #: Largest token count kept on the direct RP2 kernels; 16 is the floor.
     rp2_direct_max_tokens: int = 16
     #: Leave the input carrier uninitialized where the direct RP2 prologue
-    #: overwrites every byte it reads (was ``B12X_P8_RP2_SKIP_INPUT_CLEAR``).
+    #: overwrites every byte it reads.
     rp2_skip_input_clear: bool = True
-    #: Parallel small-M FC1 epilogue (was ``B12X_P8_EPI_PAR``).
+    #: Parallel small-M FC1 epilogue.
     epi_par: bool = True
     small_m_scheduler: bool = True
     fc1_tile_n: int = 128
     prefill_chunk_tokens: int = 0
-    #: The measured direct/grouped launch capacities a launch configuration's
-    #: ``mac=0`` selects (was ``GLM53_P8_GRID_POLICY`` when not passed).
+    #: Measured direct/grouped launch capacities selected when a launch
+    #: configuration specifies ``mac=0``.
     grid_policy: bool = True
-    #: Broadcast the single A row in the direct FC1 owner (was
-    #: ``GLM53_P8_FC1_BROADCAST_A`` when not passed).
+    #: Broadcast the single A row in the direct FC1 owner.
     fc1_broadcast_a: bool = True
     force_materialized: bool | None = None
     #: Pinned grouped-owner tile M; zero keeps the row-count tile policy.

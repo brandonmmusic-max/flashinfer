@@ -131,10 +131,28 @@ class _CompiledPrograms:
 P8_PROGRAM_FACTORY = __name__ + ":compile_p8_programs"
 
 
+def _validate_p8_program_experts(
+    spec: P8ProgramSpec, *, small_m: bool = False
+) -> None:
+    """Reject unsupported expert counts for P8 kernels with fixed 288-expert layouts."""
+
+    if (
+        spec.full_coupled
+        or spec.scale_sandwich
+        or spec.small_m_scheduler
+        or small_m
+    ) and spec.experts != 288:
+        raise ValueError(
+            "P8 full-coupled, scale-sandwich, and small-M kernels require 288 experts; "
+            f"got {spec.experts}"
+        )
+
+
 def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
     """Compile (or, while b12x plans compilations, describe) one arm."""
 
     materialized, small_m, tile_m, rp2_stride, _, _ = key
+    _validate_p8_program_experts(spec, small_m=bool(small_m))
     mac = (
         spec.mac_override
         if spec.mac_override is not None
@@ -414,6 +432,7 @@ def compile_p8_programs(spec: P8ProgramSpec, tokens: int, ordinal: int):
             "compile_p8_programs declares only the programs of full-coupled "
             "deterministic runtimes"
         )
+    _validate_p8_program_experts(spec)
     with torch.cuda.device(int(ordinal)):
         arms = {}
         for rows in p8_capacity_launch_rows(spec, tokens):
@@ -1087,8 +1106,15 @@ class P8NativeTPMoE:
             else self.zero_rotation
         )
         self.ones = torch.ones(experts, dtype=torch.float32, device=self.device)
-        if self.small_m_scheduler and self.experts != 288:
-            raise ValueError("P8 small-M requires 288 experts")
+        if (
+            self.small_m_scheduler
+            or self.full_coupled
+            or self.scale_component is not None
+        ) and self.experts != 288:
+            raise ValueError(
+                "P8 full-coupled, scale-sandwich, and small-M runtimes require 288 experts; "
+                f"got {self.experts}"
+            )
         # Every stored rate compiles both owners: the small-M (M1) arm for the
         # row counts it serves and the fused grouped arm for the rest. The
         # grouped owner is the M32-or-M64/N128 arm the tile policy or a raced
@@ -1290,6 +1316,8 @@ class P8NativeTPMoE:
                 "a full-coupled P8 runtime without its deterministic reducer "
                 "has no BF16 output stage"
             )
+        if m == 0:
+            return out
         if self.prefill_chunk_tokens and m > self.prefill_chunk_tokens:
             if not self.full_coupled or self.debug_capture:
                 raise RuntimeError(

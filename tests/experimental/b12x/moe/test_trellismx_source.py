@@ -880,6 +880,117 @@ def test_p8_per_expert_rates_reject_scalar_k5_and_allow_uniform_k5() -> None:
     )
     assert non_p8_m16.w4a8_m1_materialized is True
 
+    # P8 full-coupled, scale-sandwich, and small-M compilers fail closed when experts != 288.
+    from dataclasses import replace as dc_replace
+    from b12x.moe._shared.p8.p8_native_kernel import (
+        P8NativeTPMoE,
+        _build_arm,
+        compile_p8_programs,
+    )
+    from b12x.moe._shared.p8.kernels.p8_narrow_fc1 import P8NarrowFC1Kernel
+
+    bad_fc_spec = P8ProgramSpec.from_options(
+        dc_replace(GLM53_SERVING_OPTIONS, small_m_scheduler=False),
+        rate_set=("k4",),
+        experts=376,
+        full_coupled=True,
+    )
+    with pytest.raises(ValueError, match="288 experts"):
+        compile_p8_programs(bad_fc_spec, 16, 0)
+    with pytest.raises(ValueError, match="288 experts"):
+        _build_arm(bad_fc_spec, (False, False, 32, 0, False, False))
+
+    bad_sw_spec = P8ProgramSpec.from_options(
+        dc_replace(GLM53_SERVING_OPTIONS, small_m_scheduler=False),
+        rate_set=("k4",),
+        experts=376,
+        full_coupled=False,
+        scale_sandwich=True,
+    )
+    with pytest.raises(ValueError, match="288 experts"):
+        _build_arm(bad_sw_spec, (True, False, 32, 0, False, False))
+
+    bad_sm_spec = P8ProgramSpec.from_options(
+        dc_replace(GLM53_SERVING_OPTIONS, small_m_scheduler=True),
+        rate_set=("k4",),
+        experts=376,
+        full_coupled=False,
+        scale_sandwich=False,
+    )
+    with pytest.raises(ValueError, match="288 experts"):
+        _build_arm(bad_sm_spec, (True, False, 16, 0, False, False))
+
+    bad_key_sm_spec = P8ProgramSpec.from_options(
+        dc_replace(GLM53_SERVING_OPTIONS, small_m_scheduler=False),
+        rate_set=("k4",),
+        experts=376,
+        full_coupled=False,
+        scale_sandwich=False,
+    )
+    with pytest.raises(ValueError, match="288 experts"):
+        _build_arm(bad_key_sm_spec, (True, True, 16, 0, False, False))
+
+    # P8 narrow FC1 accepts uniform K3/K4/K5 streams only and rejects descriptors, bools, and multi-rate sets.
+    for bad_bits in (TRELLIS_RATE_P25, TrellisRateDescriptor.scalar(3), True, False, 2):
+        with pytest.raises(ValueError, match="uniform K3, K4, or K5"):
+            P8NarrowFC1Kernel(64, trellis_bits=bad_bits)
+    narrow_k4 = route_hoist_dynamic.P8DynamicKernelBackend(
+        32,
+        (16, 128),
+        activation="silu",
+        quant_recipe="w4a8_trellis",
+        trellis_codebook="procedural_npk",
+        w4a8_repacked=True,
+        num_topk=8,
+        trellis_scaled=True,
+        trellis_identity_boundary=True,
+        deterministic_output=True,
+        share_input_across_experts=True,
+        trellis_rate_set=("k4",),
+        direct_routing=True,
+        materialize_intermediate=True,
+        p8_small_m=True,
+        p8_fc1_tile_n=64,
+        p8_scale_sandwich=False,
+        p8_full_coupled=False,
+    )
+    assert isinstance(narrow_k4.materialized_phase1_kernel, P8NarrowFC1Kernel)
+    for bad_rates in (("p25",), ("k2", "k3")):
+        with pytest.raises(ValueError, match="uniform K3, K4, or K5"):
+            route_hoist_dynamic.P8DynamicKernelBackend(
+                32,
+                (16, 128),
+                activation="silu",
+                quant_recipe="w4a8_trellis",
+                trellis_codebook="procedural_npk",
+                w4a8_repacked=True,
+                num_topk=8,
+                trellis_scaled=True,
+                trellis_identity_boundary=True,
+                deterministic_output=True,
+                share_input_across_experts=True,
+                trellis_rate_set=bad_rates,
+                direct_routing=True,
+                materialize_intermediate=True,
+                p8_small_m=True,
+                p8_fc1_tile_n=64,
+                p8_scale_sandwich=False,
+                p8_full_coupled=False,
+            )
+
+    # Empty-batch (m == 0) returns caller-owned output without launching.
+    stub = P8NativeTPMoE.__new__(P8NativeTPMoE)
+    stub.hidden = 64
+    stub.topk = 2
+    stub.device = torch.device("cpu")
+    stub.full_coupled = True
+    stub.deterministic_output = True
+    empty_x = torch.empty((0, 64), dtype=torch.bfloat16)
+    empty_ids = torch.empty((0, 2), dtype=torch.int32)
+    empty_w = torch.empty((0, 2), dtype=torch.float32)
+    empty_out = torch.empty((0, 64), dtype=torch.bfloat16)
+    assert stub(empty_x, empty_w, empty_ids, out=empty_out) is empty_out
+
 
 # --------------------------------------------------------------------------- #
 # CSF: lossless storage expansion, byte-exact round trip
