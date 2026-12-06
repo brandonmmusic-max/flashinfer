@@ -277,6 +277,8 @@ def make_smem_layout_mg(
         and traits.nt_per_warp_xv == 2
     ):
         # Lock-free per-warp packed BF16x2 absmax scratch: [g, vc, gid ^ vc, warp_id] u32
+        # where gid indexes hpb // 2 = 8 head pairs (packing heads (gid, gid + 8) into one
+        # u32), giving n_v_chunks * (hpb // 2) * _MATH_WARPS * 4 = n_v_chunks * hpb * _MATH_WARPS * 2 B
         # (8 warps * 4 B = 32 B per (g, vc, gid) for conflict-free LDS.128).
         w_head_sc_group_bytes = n_v_chunks * hpb * _MATH_WARPS * 2
     else:
