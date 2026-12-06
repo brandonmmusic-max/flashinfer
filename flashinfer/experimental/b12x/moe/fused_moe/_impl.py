@@ -15917,13 +15917,14 @@ def _run_trellismx_fast_path(binding: TPMoEFP4Binding) -> torch.Tensor | None:
     """Serve a TrellisMX binding outside the grouped launch, or return None.
 
     A bundle that owns a P8 runtime runs it for every m (its direct RP2 kernels
-    up to B12X_P8_RP2_DIRECT_MAX_TOKENS, grouped above; its FP32 top-k reducer
-    stores the BF16 partial sum into the output). A bundle deserialized from
-    one carries an inert descriptor instead and raises here: it never launches
-    and never falls back to this package's arms. Otherwise m <= the small-M
-    limit the plan resolved takes the small-M arm (its own FP32 top-k sum and
-    H128/svh/H512 output stage) and larger m the grouped dynamic arm. m is
-    fixed per captured graph, so the choice is static and needs no host sync.
+    up to the configured direct small-M token limit, grouped above; its FP32
+    top-k reducer stores the BF16 partial sum into the output). A bundle
+    deserialized from one carries an inert descriptor instead and raises here:
+    it never launches and never falls back to this package's arms. Otherwise m
+    <= the small-M limit the plan resolved takes the small-M arm (its own FP32
+    top-k sum and H128/svh/H512 output stage) and larger m the grouped dynamic
+    arm. m is fixed per captured graph, so the choice is static and needs no
+    host sync.
     """
 
     from .trellismx_p8 import P8_BACKEND, trellismx_p8_attachment

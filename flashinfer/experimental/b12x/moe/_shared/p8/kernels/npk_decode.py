@@ -610,6 +610,11 @@ def w4a8_stage_trellis_b_tile_fixed_rate(
 
     span_chunks = 2 * int(tile_u32_const)
     transfers = int(k16_rows) * span_chunks
+    if cutlass.const_expr(span_chunks in (40, 48) and transfers > 2048):
+        raise ValueError(
+            f"fixed-rate magic-divide staging requires transfers <= 2048 for span_chunks={span_chunks}; "
+            f"got {transfers}"
+        )
     for i in cutlass.range_constexpr((transfers + int(tcnt) - 1) // int(tcnt)):
         idx = tidx + Int32(i * int(tcnt))
         if cutlass.const_expr((i + 1) * int(tcnt) <= transfers):

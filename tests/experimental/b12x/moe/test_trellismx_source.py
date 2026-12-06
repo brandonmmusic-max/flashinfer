@@ -934,27 +934,29 @@ def test_p8_per_expert_rates_reject_scalar_k5_and_allow_uniform_k5() -> None:
     for bad_bits in (TRELLIS_RATE_P25, TrellisRateDescriptor.scalar(3), True, False, 2):
         with pytest.raises(ValueError, match="uniform K3, K4, or K5"):
             P8NarrowFC1Kernel(64, trellis_bits=bad_bits)
-    narrow_k4 = route_hoist_dynamic.P8DynamicKernelBackend(
-        32,
-        (16, 128),
-        activation="silu",
-        quant_recipe="w4a8_trellis",
-        trellis_codebook="procedural_npk",
-        w4a8_repacked=True,
-        num_topk=8,
-        trellis_scaled=True,
-        trellis_identity_boundary=True,
-        deterministic_output=True,
-        share_input_across_experts=True,
-        trellis_rate_set=("k4",),
-        direct_routing=True,
-        materialize_intermediate=True,
-        p8_small_m=True,
-        p8_fc1_tile_n=64,
-        p8_scale_sandwich=False,
-        p8_full_coupled=False,
-    )
-    assert isinstance(narrow_k4.materialized_phase1_kernel, P8NarrowFC1Kernel)
+    for rate_name, expected_bits in (("k3", 3), ("k4", 4), ("k5", 5)):
+        narrow = route_hoist_dynamic.P8DynamicKernelBackend(
+            32,
+            (16, 128),
+            activation="silu",
+            quant_recipe="w4a8_trellis",
+            trellis_codebook="procedural_npk",
+            w4a8_repacked=True,
+            num_topk=8,
+            trellis_scaled=True,
+            trellis_identity_boundary=True,
+            deterministic_output=True,
+            share_input_across_experts=True,
+            trellis_rate_set=(rate_name,),
+            direct_routing=True,
+            materialize_intermediate=True,
+            p8_small_m=True,
+            p8_fc1_tile_n=64,
+            p8_scale_sandwich=False,
+            p8_full_coupled=False,
+        )
+        assert isinstance(narrow.materialized_phase1_kernel, P8NarrowFC1Kernel)
+        assert narrow.materialized_phase1_kernel.trellis_bits == expected_bits
     for bad_rates in (("p25",), ("k2", "k3")):
         with pytest.raises(ValueError, match="uniform K3, K4, or K5"):
             route_hoist_dynamic.P8DynamicKernelBackend(
@@ -978,7 +980,101 @@ def test_p8_per_expert_rates_reject_scalar_k5_and_allow_uniform_k5() -> None:
                 p8_full_coupled=False,
             )
 
-    # Empty-batch (m == 0) returns caller-owned output without launching.
+    # P8 full-coupled, scale-sandwich, and small-M compilers fail closed when swiglu_limit != 10.0.
+    for bad_limit in (5.0, float("nan")):
+        bad_limit_fc = P8ProgramSpec.from_options(
+            dc_replace(GLM53_SERVING_OPTIONS, small_m_scheduler=False),
+            rate_set=("k4",),
+            experts=288,
+            full_coupled=True,
+            swiglu_limit=bad_limit,
+        )
+        with pytest.raises(ValueError, match="swiglu_limit == 10.0"):
+            compile_p8_programs(bad_limit_fc, 16, 0)
+        with pytest.raises(ValueError, match="swiglu_limit == 10.0"):
+            _build_arm(bad_limit_fc, (False, False, 32, 0, False, False))
+
+        bad_limit_sw = P8ProgramSpec.from_options(
+            dc_replace(GLM53_SERVING_OPTIONS, small_m_scheduler=False),
+            rate_set=("k4",),
+            experts=288,
+            full_coupled=False,
+            scale_sandwich=True,
+            swiglu_limit=bad_limit,
+        )
+        with pytest.raises(ValueError, match="swiglu_limit == 10.0"):
+            _build_arm(bad_limit_sw, (True, False, 32, 0, False, False))
+
+        bad_limit_sm = P8ProgramSpec.from_options(
+            dc_replace(GLM53_SERVING_OPTIONS, small_m_scheduler=True),
+            rate_set=("k4",),
+            experts=288,
+            full_coupled=False,
+            scale_sandwich=False,
+            swiglu_limit=bad_limit,
+        )
+        with pytest.raises(ValueError, match="swiglu_limit == 10.0"):
+            _build_arm(bad_limit_sm, (True, False, 16, 0, False, False))
+
+        bad_limit_key_sm = P8ProgramSpec.from_options(
+            dc_replace(GLM53_SERVING_OPTIONS, small_m_scheduler=False),
+            rate_set=("k4",),
+            experts=288,
+            full_coupled=False,
+            scale_sandwich=False,
+            swiglu_limit=bad_limit,
+        )
+        with pytest.raises(ValueError, match="swiglu_limit == 10.0"):
+            _build_arm(bad_limit_key_sm, (True, True, 16, 0, False, False))
+
+    # Non-coupled materialized fallback forwards swiglu_limit into P8W4A8MaterializedPhase1Kernel.
+    mat_limited = route_hoist_dynamic.P8DynamicKernelBackend(
+        32,
+        (64, 128),
+        activation="silu",
+        quant_recipe="w4a8_trellis",
+        trellis_codebook="lut_e4m3",
+        w4a8_repacked=True,
+        num_topk=8,
+        trellis_scaled=True,
+        trellis_identity_boundary=True,
+        deterministic_output=True,
+        share_input_across_experts=True,
+        trellis_rate_set=("k4",),
+        direct_routing=False,
+        materialize_intermediate=True,
+        p8_small_m=False,
+        p8_fc1_tile_n=128,
+        p8_scale_sandwich=False,
+        p8_full_coupled=False,
+        swiglu_limit=7.0,
+    )
+    assert mat_limited.materialized_phase1_kernel.has_swiglu_limit is True
+    assert mat_limited.materialized_phase1_kernel.swiglu_limit == 7.0
+    mat_unlimited = route_hoist_dynamic.P8DynamicKernelBackend(
+        32,
+        (64, 128),
+        activation="silu",
+        quant_recipe="w4a8_trellis",
+        trellis_codebook="lut_e4m3",
+        w4a8_repacked=True,
+        num_topk=8,
+        trellis_scaled=True,
+        trellis_identity_boundary=True,
+        deterministic_output=True,
+        share_input_across_experts=True,
+        trellis_rate_set=("k4",),
+        direct_routing=False,
+        materialize_intermediate=True,
+        p8_small_m=False,
+        p8_fc1_tile_n=128,
+        p8_scale_sandwich=False,
+        p8_full_coupled=False,
+        swiglu_limit=None,
+    )
+    assert mat_unlimited.materialized_phase1_kernel.has_swiglu_limit is False
+
+    # Empty-batch (m == 0) enforces contract checks before returning caller-owned output.
     stub = P8NativeTPMoE.__new__(P8NativeTPMoE)
     stub.hidden = 64
     stub.topk = 2
@@ -990,6 +1086,54 @@ def test_p8_per_expert_rates_reject_scalar_k5_and_allow_uniform_k5() -> None:
     empty_w = torch.empty((0, 2), dtype=torch.float32)
     empty_out = torch.empty((0, 64), dtype=torch.bfloat16)
     assert stub(empty_x, empty_w, empty_ids, out=empty_out) is empty_out
+    with pytest.raises(RuntimeError, match="output contract mismatch"):
+        stub(empty_x, empty_w, empty_ids, out=torch.empty((0, 32), dtype=torch.bfloat16))
+    with pytest.raises(RuntimeError, match="routing contract mismatch"):
+        stub(empty_x, empty_w, torch.empty((0, 4), dtype=torch.int32), out=empty_out)
+
+
+def test_p8_compile_spec_keys_swiglu_limit(monkeypatch) -> None:
+    """Monolithic P8 arm KernelCompileSpec includes swiglu_limit and distinguishes values."""
+    from dataclasses import replace as dc_replace
+    from b12x.moe._shared.p8 import p8_native_kernel as p8_nk
+    from b12x.moe._shared.p8.options import GLM53_SERVING_OPTIONS
+    from b12x.moe._shared.p8.plan import P8ProgramSpec
+
+    captured_specs = []
+
+    def _fake_compile(*_args, compile_spec=None, **_kwargs):
+        captured_specs.append(compile_spec)
+        return object()
+
+    monkeypatch.setattr(p8_nk, "b12x_compile", _fake_compile)
+    monkeypatch.setattr(p8_nk, "attach_programs", lambda obj, *_p: obj)
+    monkeypatch.setattr(p8_nk, "get_max_active_clusters", lambda _n: 64)
+    monkeypatch.setattr(p8_nk, "current_cuda_stream", lambda: None)
+
+    base_opts = dc_replace(
+        GLM53_SERVING_OPTIONS,
+        small_m_scheduler=False,
+        down_remainder="none",
+    )
+    key = (False, False, 32, 0, False, False)
+    for limit in (10.0, 5.0):
+        spec = P8ProgramSpec.from_options(
+            base_opts,
+            rate_set=("k4",),
+            experts=288,
+            full_coupled=False,
+            scale_sandwich=False,
+            swiglu_limit=limit,
+        )
+        p8_nk._build_arm(spec, key)
+
+    import json
+
+    assert len(captured_specs) == 2
+    assert captured_specs[0].version == 42
+    assert captured_specs[0].hash_key != captured_specs[1].hash_key
+    assert ["swiglu_limit", "10.0"] in json.loads(captured_specs[0].json_key)["facts"]
+    assert ["swiglu_limit", "5.0"] in json.loads(captured_specs[1].json_key)["facts"]
 
 
 # --------------------------------------------------------------------------- #

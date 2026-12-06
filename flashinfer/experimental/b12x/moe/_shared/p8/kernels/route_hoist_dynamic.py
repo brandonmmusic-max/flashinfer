@@ -2647,6 +2647,7 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
             # non-split activations (notably ReLU2) instead of rejecting them
             # during otherwise valid monolithic-kernel construction.
             activation=self.activation if phase1_split else "silu",
+            swiglu_limit=self.swiglu_limit if self.has_swiglu_limit else None,
             trellis_codebook=(self.trellis_codebook if phase1_split else "lut_e4m3"),
             trellis_scaled=self.trellis_scaled and phase1_split,
             trellis_identity_boundary=(self.trellis_identity_boundary and phase1_split),

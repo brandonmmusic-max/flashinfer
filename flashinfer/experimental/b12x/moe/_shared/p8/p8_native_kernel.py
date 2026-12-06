@@ -148,11 +148,29 @@ def _validate_p8_program_experts(
         )
 
 
+def _validate_p8_program_swiglu_limit(
+    spec: P8ProgramSpec, *, small_m: bool = False
+) -> None:
+    """Reject non-10.0 SwiGLU limits for P8 FC1 kernels that hardcode cap 10.0."""
+
+    if (
+        spec.full_coupled
+        or spec.scale_sandwich
+        or spec.small_m_scheduler
+        or small_m
+    ) and float(spec.swiglu_limit) != 10.0:
+        raise ValueError(
+            "P8 full-coupled, scale-sandwich, and small-M kernels require swiglu_limit == 10.0; "
+            f"got {spec.swiglu_limit}"
+        )
+
+
 def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
     """Compile (or, while b12x plans compilations, describe) one arm."""
 
     materialized, small_m, tile_m, rp2_stride, _, _ = key
     _validate_p8_program_experts(spec, small_m=bool(small_m))
+    _validate_p8_program_swiglu_limit(spec, small_m=bool(small_m))
     mac = (
         spec.mac_override
         if spec.mac_override is not None
@@ -332,7 +350,7 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
         # four ranks of a layer compile and race one identical program.
         compile_spec=KernelCompileSpec.from_fields(
             "glm53.p8.native.tp",
-            41,
+            42,
             ("fc1_row_alias376", 1),
             ("requested_m_regime_direct_policy", 1),
             ("fc1_route_hoist", 1),
@@ -361,6 +379,10 @@ def _build_arm(spec: P8ProgramSpec, key: tuple) -> _CompiledArm:
             ("full_coupled", int(spec.full_coupled)),
             ("codebook", "procedural_npk"),
             ("deterministic_output", int(spec.deterministic_output)),
+            (
+                "swiglu_limit",
+                repr(0.0 if float(spec.swiglu_limit) == 0.0 else float(spec.swiglu_limit)),
+            ),
             ("down_remainder", int(spec.p8_down_remainder)),
             (
                 "down_remainder_phases",
@@ -433,6 +455,7 @@ def compile_p8_programs(spec: P8ProgramSpec, tokens: int, ordinal: int):
             "deterministic runtimes"
         )
     _validate_p8_program_experts(spec)
+    _validate_p8_program_swiglu_limit(spec)
     with torch.cuda.device(int(ordinal)):
         arms = {}
         for rows in p8_capacity_launch_rows(spec, tokens):
@@ -1115,6 +1138,15 @@ class P8NativeTPMoE:
                 "P8 full-coupled, scale-sandwich, and small-M runtimes require 288 experts; "
                 f"got {self.experts}"
             )
+        if (
+            self.small_m_scheduler
+            or self.full_coupled
+            or self.scale_component is not None
+        ) and self.swiglu_limit != 10.0:
+            raise ValueError(
+                "P8 full-coupled, scale-sandwich, and small-M runtimes require swiglu_limit == 10.0; "
+                f"got {self.swiglu_limit}"
+            )
         # Every stored rate compiles both owners: the small-M (M1) arm for the
         # row counts it serves and the fused grouped arm for the rest. The
         # grouped owner is the M32-or-M64/N128 arm the tile policy or a raced
@@ -1260,12 +1292,14 @@ class P8NativeTPMoE:
         """Run one call through the arm its row count selects.
 
         ``scratch`` is the caller's arena (:meth:`scratch_specs` sizes it): every
-        buffer the call touches is carved out of it, so a call allocates neither
-        scratch nor an output, and a call without a large enough or 16-byte
-        aligned arena raises. ``out`` is the caller's output storage and is
-        required: the arena holds no result, so a call never returns storage a
-        later call overwrites. ``config`` is the launch configuration the
-        prepared plan selected.
+        buffer a non-empty call touches is carved out of it, so a call allocates
+        neither scratch nor an output, and a non-empty call without a large
+        enough 16-byte-aligned arena raises. An empty batch (``m == 0``)
+        validates input, routing, output, and determinism contracts and returns
+        ``out`` early without touching ``scratch`` or launching a kernel. ``out``
+        is the caller's output storage and is required: the arena holds no
+        result, so a call never returns storage a later call overwrites.
+        ``config`` is the launch configuration the prepared plan selected.
         """
         if (
             x.dtype != torch.bfloat16
@@ -1376,16 +1410,15 @@ class P8NativeTPMoE:
         # The region is declared last, so the clear is the prefix before it
         # plus any alignment padding after it (none at the serving geometry);
         # that padding lies outside every region and no kernel addresses it.
+        direct_rp2_clear_skip = bool(
+            self.rp2_skip_input_clear
+            and small_m
+            and self.full_coupled
+            and self.p8_input_rowpack
+            and self.fc1_broadcast_a
+        )
         skip_all_clear = bool(
-            (
-                self.rp2_skip_input_clear
-                and small_m
-                and self.full_coupled
-                and self.p8_input_rowpack
-                and self.fc1_broadcast_a
-                and self.per_expert_rates
-                and tile_m == 16
-            )
+            (direct_rp2_clear_skip and self.per_expert_rates and tile_m == 16)
             or (
                 not small_m
                 and materialized
@@ -1410,13 +1443,7 @@ class P8NativeTPMoE:
                 and not self.p8_down_remainder
             ):
                 clear_start = layout.region("barrier_count").offset
-            elif (
-                self.rp2_skip_input_clear
-                and small_m
-                and self.full_coupled
-                and self.p8_input_rowpack
-                and self.fc1_broadcast_a
-            ):
+            elif direct_rp2_clear_skip:
                 clear_start = layout.region(INTERMEDIATE).offset
             else:
                 clear_start = 0
@@ -1456,7 +1483,7 @@ class P8NativeTPMoE:
             m,
             arm=arm.mac,
             config=0 if config is None else config.mac,
-            policy=self.grid_policy and self.world_size in (2, 4),
+            policy=self.grid_policy,
             pin=self.mac_override,
         )
         arm.compiled(

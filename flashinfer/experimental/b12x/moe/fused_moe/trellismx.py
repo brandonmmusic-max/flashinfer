@@ -31,6 +31,14 @@ from typing import Mapping
 
 import torch
 
+from .._shared.p8.rates import (
+    PAIR_MIX_INCREMENT,
+    PAIR_MIX_MULTIPLIER,
+    PER_EXPERT_SCHEMA,
+    PER_EXPERT_SCHEMA_V2,
+    PER_EXPERT_SCHEMAS,
+    RATE_TILE_U32,
+)
 from .config import (
     RateGranularity,
     ScaleGranularity,
@@ -71,13 +79,8 @@ BOUNDARY = "coupled-h512-h128-suh-svh-v1"
 ACTIVATION = "silu-cap10"
 SUPPORTED_BITS = (2, 3, 4)
 SLOT_CHANNELS = 32
-PER_EXPERT_SCHEMA = "glm53-p8-coupled-h512-h128-tp4-rank-per-expert.v1"
-PER_EXPERT_SCHEMA_V2 = "trellismx-p8-coupled-per-expert-rank.v2"
-PER_EXPERT_SCHEMAS = (PER_EXPERT_SCHEMA, PER_EXPERT_SCHEMA_V2)
 PER_EXPERT_RATES = ("k2", "p25", "k3", "k4")
-PER_EXPERT_TILE_U32 = {"k2": 16, "p25": 20, "k3": 24, "k4": 32}
-PAIR_MIX_MULTIPLIER = 1664525
-PAIR_MIX_INCREMENT = 1013904223
+PER_EXPERT_TILE_U32 = {rate: RATE_TILE_U32[rate] for rate in PER_EXPERT_RATES}
 
 #: Projection block of the coupled boundary's outer (hidden) Hadamard stage.
 PROJECTION_BLOCK = 512

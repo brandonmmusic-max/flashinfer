@@ -56,15 +56,16 @@ from b12x.moe._shared.kernels.w4a8_trellis_decode import (
     _w4a8_trellis_window_words,
 )
 
+from b12x.moe._shared.p8.rates import (
+    PAIR_MIX_INCREMENT as _PAIR_MIX_OFFSET,
+    PAIR_MIX_MULTIPLIER as _PAIR_MIX_MULTIPLIER,
+)
+
 #: Every trellis rate the procedural-NPK law decodes.
 NPK_RATES = (2, 3, 4, 5)
 
 # E4M3 finite maximum; ``cvt.rn.satfinite`` clamps to it.
 E4M3_MAX = 448.0
-
-# Fixed p25 pair bijection, frozen by pq.codec.trellis.PAIR_MIX.
-_PAIR_MIX_MULTIPLIER = 1664525
-_PAIR_MIX_OFFSET = 1013904223
 
 
 # ---------------------------------------------------------------------------
