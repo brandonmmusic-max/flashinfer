@@ -31,12 +31,12 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int32, Uint32, const_expr
-from cutlass._mlir.dialects import llvm
-from cutlass.cutlass_dsl import Int64, T, dsl_user_op
+from cutlass.cutlass_dsl import Int64
 from cutlass.cute.nvgpu import cpasync
 
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
+    ld_global_nc_u16_zext_u32,
     ld_global_nc_u32,
     ld_global_nc_v2_u32,
     ld_global_v4_f32,
@@ -68,27 +68,10 @@ from b12x.attention.paged.forward_paged import (
     _paged_kv_tma_plane_stage_layout,
 )
 
+from .._shared._relative_constants import SMEM_LIMIT
+
 LOG2_E = 1.4426950408889634
 LN_2 = 0.6931471805599453
-SMEM_LIMIT = 99 * 1024
-
-
-@dsl_user_op
-def _ld_global_nc_u16(base_ptr: Int64, *, loc=None, ip=None) -> Uint32:
-    """Load 16 bits from read-only global memory (.nc), zero-extended to u32."""
-    return Uint32(
-        llvm.inline_asm(
-            T.i32(),
-            [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
-            "ld.global.nc.u16 $0, [$1];",
-            "=r,l",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
 
 
 @cute.jit
@@ -362,10 +345,10 @@ def _online_softmax_biased_interior(
             d_base = causal_hi[row_slot] - (tile_sub_base + lane_pair_base)
             for sub in cutlass.range_constexpr(n_sub):
                 d0 = d_base - Int32(sub * 16)
-                b0 = u32_as_f32(_ld_global_nc_u16(bptr + Int64(d0) * Int64(2)) << Uint32(16))
-                b1 = u32_as_f32(_ld_global_nc_u16(bptr + Int64(d0 - Int32(1)) * Int64(2)) << Uint32(16))
-                b4 = u32_as_f32(_ld_global_nc_u16(bptr + Int64(d0 - Int32(8)) * Int64(2)) << Uint32(16))
-                b5 = u32_as_f32(_ld_global_nc_u16(bptr + Int64(d0 - Int32(9)) * Int64(2)) << Uint32(16))
+                b0 = u32_as_f32(ld_global_nc_u16_zext_u32(bptr + Int64(d0) * Int64(2)) << Uint32(16))
+                b1 = u32_as_f32(ld_global_nc_u16_zext_u32(bptr + Int64(d0 - Int32(1)) * Int64(2)) << Uint32(16))
+                b4 = u32_as_f32(ld_global_nc_u16_zext_u32(bptr + Int64(d0 - Int32(8)) * Int64(2)) << Uint32(16))
+                b5 = u32_as_f32(ld_global_nc_u16_zext_u32(bptr + Int64(d0 - Int32(9)) * Int64(2)) << Uint32(16))
                 x0, x1 = cute.arch.fma_packed_f32x2((s_frag[sub, r0], s_frag[sub, r1]), scale_pair, (b0, b1))
                 x4, x5 = cute.arch.fma_packed_f32x2((s_frag[sub, r4], s_frag[sub, r5]), scale_pair, (b4, b5))
                 x0, x1 = cute.arch.mul_packed_f32x2((x0, x1), log2_pair)
@@ -517,10 +500,10 @@ def _tail_scale_bias_mask_softmax(
             if row_valid[row_slot] != Int32(0):
                 bptr = bias_ptr[row_slot]
                 d0 = causal_hi[row_slot] - (sub_base + lane_pair_base)
-                b0 = u32_as_f32(_ld_global_nc_u16(bptr + Int64(d0) * Int64(2)) << Uint32(16))
-                b1 = u32_as_f32(_ld_global_nc_u16(bptr + Int64(d0 - Int32(1)) * Int64(2)) << Uint32(16))
-                b4 = u32_as_f32(_ld_global_nc_u16(bptr + Int64(d0 - Int32(8)) * Int64(2)) << Uint32(16))
-                b5 = u32_as_f32(_ld_global_nc_u16(bptr + Int64(d0 - Int32(9)) * Int64(2)) << Uint32(16))
+                b0 = u32_as_f32(ld_global_nc_u16_zext_u32(bptr + Int64(d0) * Int64(2)) << Uint32(16))
+                b1 = u32_as_f32(ld_global_nc_u16_zext_u32(bptr + Int64(d0 - Int32(1)) * Int64(2)) << Uint32(16))
+                b4 = u32_as_f32(ld_global_nc_u16_zext_u32(bptr + Int64(d0 - Int32(8)) * Int64(2)) << Uint32(16))
+                b5 = u32_as_f32(ld_global_nc_u16_zext_u32(bptr + Int64(d0 - Int32(9)) * Int64(2)) << Uint32(16))
                 s_frag[0, r0] = (s_frag[0, r0] * sm_scale + b0) * log2_e
                 s_frag[0, r1] = (s_frag[0, r1] * sm_scale + b1) * log2_e
                 s_frag[0, r4] = (s_frag[0, r4] * sm_scale + b4) * log2_e
@@ -547,7 +530,7 @@ def _tail_scale_bias_mask_softmax(
                 if any_biased:
                     dist = causal_hi[row_slot] - key_abs
                     if dist < Int32(rel_extent):
-                        b_u32 = _ld_global_nc_u16(bias_ptr[row_slot] + Int64(dist) * Int64(2))
+                        b_u32 = ld_global_nc_u16_zext_u32(bias_ptr[row_slot] + Int64(dist) * Int64(2))
                         s = s + u32_as_f32(b_u32 << Uint32(16))
                 s_frag[0, reg_id] = s * log2_e
             else:
@@ -1355,7 +1338,7 @@ class RelativePrefillKernel:
                     sink_sig = Float32(0.0)
                     if has_mass and d_star > Float32(0.0):
                         sink_row = cutlass.select_(mSink.shape[0] > Int32(1), q_row, Int32(0))
-                        s_u32 = _ld_global_nc_u16(
+                        s_u32 = ld_global_nc_u16_zext_u32(
                             get_ptr_as_int64(
                                 mSinkBytes,
                                 Int64(sink_row) * Int64(mSink.stride[0]) * Int64(2)
@@ -1536,7 +1519,7 @@ class RelativePrefillMergeKernel:
             lse = m_row + cute.math.log2(s_row, fastmath=True) * Float32(LN_2)
             mSinkBytes = cute.flatten(cute.recast_tensor(mSink, cutlass.Uint8))
             sink_row = cutlass.select_(mSink.shape[0] > Int32(1), q_row, Int32(0))
-            s_u32 = _ld_global_nc_u16(
+            s_u32 = ld_global_nc_u16_zext_u32(
                 get_ptr_as_int64(
                     mSinkBytes,
                     Int64(sink_row) * Int64(mSink.stride[0]) * Int64(2) + Int64(head) * Int64(2),

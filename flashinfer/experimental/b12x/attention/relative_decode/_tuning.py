@@ -12,7 +12,7 @@ from b12x.preparation import (
 )
 from b12x.preparation._efficiency import capture_autotune_effort
 
-from ._kernel import SMEM_LIMIT, default_max_splits
+from .._shared._relative_constants import SMEM_LIMIT, default_max_splits
 
 MAX_Q_PER_REQ = 16
 MAX_SPLITS = 32

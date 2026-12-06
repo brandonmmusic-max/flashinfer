@@ -744,7 +744,9 @@ def compile_small_k16_projection(ordinal: int, n: int):
         )
 
     def run(x, weight, out, bias=None, *, scratch=None, flags=None):
-        del bias, scratch, flags
+        if bias is not None:
+            raise ValueError("small-K16 GEMM does not support bias")
+        del scratch, flags
         with torch.cuda.device(ordinal):
             run_compiled(
                 raw,
@@ -775,11 +777,7 @@ def _compile_tc_projection_cached(
     use_dsmem: bool,
     bias_dtype: str | None = None,
 ):
-    """Compile one TensorCoreGemvKernel (or SmallK16GemmKernel for K=16)."""
-    if int(k) == TC_SMALL_K:
-        if output_dtype != "bfloat16" or bias_dtype is not None or int(split_k) != 1:
-            raise ValueError("small-K16 GEMM requires BF16 output without bias or split_k")
-        return compile_small_k16_projection(ordinal, n)
+    """Compile one TensorCoreGemvKernel."""
     y_type = getattr(torch, output_dtype)
     ct_y = Float32 if y_type == torch.float32 else BFloat16
     b_type = torch.bfloat16 if bias_dtype is None else getattr(torch, bias_dtype)
@@ -964,6 +962,12 @@ def compile_tc_projection(
     use_pdl: bool | None = None,
     use_dsmem: bool | None = None,
 ):
+    if int(k) == TC_SMALL_K:
+        if output_dtype != "bfloat16" or bias_dtype is not None or int(split_k) != 1:
+            raise ValueError(
+                "small-K16 GEMM requires BF16 output without bias or split_k"
+            )
+        return compile_small_k16_projection(ordinal, n)
     resolved_pdl = (
         sm120_consumer_pdl_enabled(ordinal, env_var="B12X_BF16_GEMV_PDL")
         if use_pdl is None
@@ -980,17 +984,29 @@ def compile_tc_projection(
             raise ValueError(
                 f"DSMEM cluster split-K (split_k={split_k}) is not supported on device {ordinal} / active stream context"
             )
-    launcher = _compile_tc_projection_cached(
-        ordinal,
-        max_rows,
-        split_k,
-        n,
-        k,
-        output_dtype,
-        resolved_pdl,
-        resolved_dsmem,
-        bias_dtype,
-    )
+    if bias_dtype is None:
+        launcher = _compile_tc_projection_cached(
+            ordinal,
+            max_rows,
+            split_k,
+            n,
+            k,
+            output_dtype,
+            resolved_pdl,
+            resolved_dsmem,
+        )
+    else:
+        launcher = _compile_tc_projection_cached(
+            ordinal,
+            max_rows,
+            split_k,
+            n,
+            k,
+            output_dtype,
+            resolved_pdl,
+            resolved_dsmem,
+            bias_dtype,
+        )
     if resolved_dsmem:
         warps = _tc_warps(k, split_k)
         n_blocks = (int(n) + 15) // 16

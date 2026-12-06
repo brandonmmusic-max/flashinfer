@@ -11,6 +11,7 @@ from cutlass.cutlass_dsl import T as _MLIR_T, dsl_user_op
 
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
+    ld_global_nc_v4_f32,
     ld_global_nc_v4_u32_pure,
     st_global_v4_u32,
     u32_as_f32,
@@ -25,22 +26,6 @@ def _fadd(a, b):
 @cute.jit
 def _flat(pointer: cute.Pointer):
     return cute.make_tensor(pointer, cute.make_layout((Int64(1) << Int64(50),)))
-
-
-@dsl_user_op
-def _ld_nc_v4_f32(addr: Int64, *, loc=None, ip=None):
-    res = llvm.inline_asm(
-        llvm.StructType.get_literal([_MLIR_T.f32(), _MLIR_T.f32(), _MLIR_T.f32(), _MLIR_T.f32()]),
-        [addr.ir_value(loc=loc, ip=ip)],
-        "ld.global.nc.v4.f32 {$0, $1, $2, $3}, [$4];",
-        "=f,=f,=f,=f,l",
-        has_side_effects=False,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-    return tuple(Float32(llvm.extractvalue(_MLIR_T.f32(), res, [i], loc=loc, ip=ip)) for i in range(4))
 
 
 @dsl_user_op
@@ -75,7 +60,13 @@ def _unpack8(w0: Uint32, w1: Uint32, w2: Uint32, w3: Uint32):
 
 
 class VecResidualMixKernel:
-    """Single-pass vectorized residual mix with one barrier for all source statistics."""
+    """Single-pass vectorized residual mix with one barrier for all source statistics.
+
+    Requires 16-byte-aligned base pointers and outer byte strides for all BF16
+    and FP32 operands. Callers must ensure ``output`` does not alias ``blocks``,
+    ``last``, or ``addend``, because source reads use the read-only non-coherent
+    cache path (``ld.global.nc``).
+    """
 
     def __init__(self, d: int, s: int, has_addend: bool, normalize: bool, eps: float, norm_eps: float):
         self.d = int(d)
@@ -168,7 +159,7 @@ class VecResidualMixKernel:
         col_b_f32 = Int64(tid) * Int64(32)
 
         q_base = get_ptr_as_int64(queries, Int64(0)) + Int64(query) * Int64(self.d * 4) + col_b_f32
-        qs = (*_ld_nc_v4_f32(q_base), *_ld_nc_v4_f32(q_base + Int64(16)))
+        qs = (*ld_global_nc_v4_f32(q_base), *ld_global_nc_v4_f32(q_base + Int64(16)))
         b_base = get_ptr_as_int64(blocks, Int64(0))
         l_base = get_ptr_as_int64(last, Int64(0))
         a_base = get_ptr_as_int64(addend, Int64(0))
@@ -255,7 +246,7 @@ class VecResidualMixKernel:
         scale = cute.math.rsqrt(tass / Float32(self.d) + Float32(self.norm_eps))
 
         wt_base = get_ptr_as_int64(weight, Int64(0)) + Int64(query) * Int64(self.d * 4) + col_b_f32
-        wt = (*_ld_nc_v4_f32(wt_base), *_ld_nc_v4_f32(wt_base + Int64(16)))
+        wt = (*ld_global_nc_v4_f32(wt_base), *ld_global_nc_v4_f32(wt_base + Int64(16)))
         o_addr = (
             get_ptr_as_int64(output, Int64(0))
             + (Int64(query) * out_stride + Int64(token) * out_row_stride) * Int64(2)

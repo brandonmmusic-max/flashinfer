@@ -303,17 +303,15 @@ def ld_global_nc_v2_u32(base_ptr: Int64, *, loc=None, ip=None) -> Tuple[Uint32, 
     )
 
 
-@dsl_user_op
-def ld_global_nc_v4_u32(
-    base_ptr: Int64, *, loc=None, ip=None
+def _ld_global_nc_v4_u32(
+    base_ptr: Int64, *, has_side_effects: bool, loc=None, ip=None
 ) -> Tuple[Uint32, Uint32, Uint32, Uint32]:
-    """Load 128 bits (4 x uint32) from global memory via non-coherent cache (.nc)."""
     result = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
         [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
         "ld.global.nc.v4.u32 {$0, $1, $2, $3}, [$4];",
         "=r,=r,=r,=r,l",
-        has_side_effects=True,
+        has_side_effects=has_side_effects,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
         loc=loc,
@@ -325,6 +323,14 @@ def ld_global_nc_v4_u32(
         Uint32(llvm.extractvalue(T.i32(), result, [2], loc=loc, ip=ip)),
         Uint32(llvm.extractvalue(T.i32(), result, [3], loc=loc, ip=ip)),
     )
+
+
+@dsl_user_op
+def ld_global_nc_v4_u32(
+    base_ptr: Int64, *, loc=None, ip=None
+) -> Tuple[Uint32, Uint32, Uint32, Uint32]:
+    """Load 128 bits (4 x uint32) from global memory via non-coherent cache (.nc)."""
+    return _ld_global_nc_v4_u32(base_ptr, has_side_effects=True, loc=loc, ip=ip)
 
 
 @dsl_user_op
@@ -332,11 +338,19 @@ def ld_global_nc_v4_u32_pure(
     base_ptr: Int64, *, loc=None, ip=None
 ) -> Tuple[Uint32, Uint32, Uint32, Uint32]:
     """Load 128 bits (4 x uint32) via non-coherent cache (.nc) without side effects."""
+    return _ld_global_nc_v4_u32(base_ptr, has_side_effects=False, loc=loc, ip=ip)
+
+
+@dsl_user_op
+def ld_global_nc_v4_f32(
+    base_ptr: Int64, *, loc=None, ip=None
+) -> Tuple[Float32, Float32, Float32, Float32]:
+    """Load 128 bits (4 x float32) via non-coherent cache (.nc) without side effects."""
     result = llvm.inline_asm(
-        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        llvm.StructType.get_literal([T.f32(), T.f32(), T.f32(), T.f32()]),
         [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
-        "ld.global.nc.v4.u32 {$0, $1, $2, $3}, [$4];",
-        "=r,=r,=r,=r,l",
+        "ld.global.nc.v4.f32 {$0, $1, $2, $3}, [$4];",
+        "=f,=f,=f,=f,l",
         has_side_effects=False,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -344,10 +358,10 @@ def ld_global_nc_v4_u32_pure(
         ip=ip,
     )
     return (
-        Uint32(llvm.extractvalue(T.i32(), result, [0], loc=loc, ip=ip)),
-        Uint32(llvm.extractvalue(T.i32(), result, [1], loc=loc, ip=ip)),
-        Uint32(llvm.extractvalue(T.i32(), result, [2], loc=loc, ip=ip)),
-        Uint32(llvm.extractvalue(T.i32(), result, [3], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), result, [0], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), result, [1], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), result, [2], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), result, [3], loc=loc, ip=ip)),
     )
 
 
@@ -377,6 +391,24 @@ def ld_global_nc_u16(base_ptr: Int64, *, loc=None, ip=None) -> Uint16:
             [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
             "ld.global.nc.u16 $0, [$1];",
             "=h,l",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def ld_global_nc_u16_zext_u32(base_ptr: Int64, *, loc=None, ip=None) -> Uint32:
+    """Load 16 bits from read-only global memory (.nc), zero-extended to u32."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
+            "ld.global.nc.u16 $0, [$1];",
+            "=r,l",
             has_side_effects=False,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,

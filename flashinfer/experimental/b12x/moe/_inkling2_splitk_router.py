@@ -5,6 +5,7 @@ from __future__ import annotations
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
+import torch
 from cutlass import BFloat16, Float32, Int32, Int64
 
 from b12x._lib.compiler import run_compiled
@@ -44,10 +45,50 @@ class SplitKRouterGemvKernel:
                 f"SplitKRouterGemvKernel requires 1 <= rows <= {cls.MAX_ROWS}, got {rows_i}"
             )
 
-    @classmethod
-    def launch(cls, compiled, x, w, partials, *, stream=None) -> None:
+    def launch(self, compiled, x, w, partials, *, stream=None) -> None:
+        for name, tensor in (("x", x), ("w", w), ("partials", partials)):
+            if not tensor.is_cuda:
+                raise ValueError(f"{name} must be a CUDA tensor, got device {tensor.device}")
+        if w.device != x.device or partials.device != x.device:
+            raise ValueError(
+                f"x, w, and partials must reside on the same CUDA device, got "
+                f"{x.device}, {w.device}, {partials.device}"
+            )
+        if x.dtype != torch.bfloat16:
+            raise ValueError(f"x must have dtype torch.bfloat16, got {x.dtype}")
+        if w.dtype != torch.bfloat16:
+            raise ValueError(f"w must have dtype torch.bfloat16, got {w.dtype}")
+        if partials.dtype != torch.float32:
+            raise ValueError(f"partials must have dtype torch.float32, got {partials.dtype}")
+        if x.ndim != 2:
+            raise ValueError(f"x must be 2-D, got shape {tuple(x.shape)}")
         rows = int(x.shape[0])
-        cls.validate_rows(rows)
+        self.validate_rows(rows)
+        if tuple(x.shape) != (rows, self.k):
+            raise ValueError(f"x must have shape ({rows}, {self.k}), got {tuple(x.shape)}")
+        if tuple(w.shape) != (self.n, self.k):
+            raise ValueError(f"w must have shape ({self.n}, {self.k}), got {tuple(w.shape)}")
+        if tuple(partials.shape) != (self.splits, rows, self.n):
+            raise ValueError(
+                f"partials must have shape ({self.splits}, {rows}, {self.n}), got {tuple(partials.shape)}"
+            )
+        if x.stride(1) != 1:
+            raise ValueError(f"x must have unit inner stride, got stride {tuple(x.stride())}")
+        if w.stride(1) != 1:
+            raise ValueError(f"w must have unit inner stride, got stride {tuple(w.stride())}")
+        if not partials.is_contiguous():
+            raise ValueError("partials must be contiguous")
+        for name, tensor in (("x", x), ("w", w), ("partials", partials)):
+            if tensor.data_ptr() % 16 != 0:
+                raise ValueError(f"{name} base pointer must be 16-byte aligned")
+        if x.stride(0) % 8 != 0:
+            raise ValueError(
+                f"x row stride must be a multiple of 8 elements (16 bytes), got {x.stride(0)}"
+            )
+        if w.stride(0) % 8 != 0:
+            raise ValueError(
+                f"w row stride must be a multiple of 8 elements (16 bytes), got {w.stride(0)}"
+            )
         cu_stream = current_cuda_stream() if stream is None else stream
         run_compiled(
             compiled,

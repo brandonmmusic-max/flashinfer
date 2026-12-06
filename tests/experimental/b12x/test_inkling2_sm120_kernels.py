@@ -68,7 +68,7 @@ def test_small_k16_gemm_and_tc_gemv_bias():
 def test_splitk_router_gemv_matches_reference():
     import cutlass.cute as cute
     from cutlass import BFloat16, Float32, Int32, Int64
-    from b12x._lib.compiler import compile as b12x_compile, run_compiled
+    from b12x._lib.compiler import compile as b12x_compile
     from b12x._lib.utils.device import current_cuda_stream
     from b12x._lib.utils.pointers import make_ptr
     from b12x.moe._inkling2_splitk_router import SplitKRouterGemvKernel
@@ -90,18 +90,7 @@ def test_splitk_router_gemv_matches_reference():
         Int64(k),
         current_cuda_stream(),
     )
-    run_compiled(
-        compiled,
-        (
-            make_ptr(BFloat16, x.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(BFloat16, w.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(Float32, partials.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-            Int32(tokens),
-            Int64(x.stride(0)),
-            Int64(w.stride(0)),
-            current_cuda_stream(),
-        ),
-    )
+    kernel.launch(compiled, x, w, partials)
     out = partials.sum(dim=0)
     ref = x.float() @ w.float().T
     assert (out - ref).abs().max().item() < 5e-2
@@ -588,6 +577,99 @@ def test_splitk_router_gemv_validation():
             SplitKRouterGemvKernel.validate_rows(bad_rows)
     for good_rows in (1, 4, 8):
         SplitKRouterGemvKernel.validate_rows(good_rows)
+
+    n, k, splits, rows = 128, 2304, 6, 4
+    kernel = SplitKRouterGemvKernel(n, k, splits)
+    x = torch.empty((rows, k), dtype=torch.bfloat16, device="cuda")
+    w = torch.empty((n, k), dtype=torch.bfloat16, device="cuda")
+    partials = torch.empty((splits, rows, n), dtype=torch.float32, device="cuda")
+
+    # CPU tensor rejection.
+    with pytest.raises(ValueError, match="CUDA"):
+        kernel.launch(None, x.cpu(), w, partials)
+    with pytest.raises(ValueError, match="CUDA"):
+        kernel.launch(None, x, w.cpu(), partials)
+    with pytest.raises(ValueError, match="CUDA"):
+        kernel.launch(None, x, w, partials.cpu())
+
+    # Dtype rejection.
+    with pytest.raises(ValueError, match="dtype"):
+        kernel.launch(None, x.float(), w, partials)
+    with pytest.raises(ValueError, match="dtype"):
+        kernel.launch(None, x, w.float(), partials)
+    with pytest.raises(ValueError, match="dtype"):
+        kernel.launch(None, x, w, partials.to(torch.bfloat16))
+
+    # Shape and rows rejection (including reused [splits, MAX_ROWS, n] partials with rows < MAX_ROWS).
+    with pytest.raises(ValueError, match="2-D"):
+        kernel.launch(None, x.unsqueeze(0), w, partials)
+    with pytest.raises(ValueError, match="rows"):
+        kernel.launch(
+            None,
+            torch.empty((SplitKRouterGemvKernel.MAX_ROWS + 1, k), dtype=torch.bfloat16, device="cuda"),
+            w,
+            torch.empty((splits, SplitKRouterGemvKernel.MAX_ROWS + 1, n), dtype=torch.float32, device="cuda"),
+        )
+    with pytest.raises(ValueError, match="shape"):
+        kernel.launch(None, torch.empty((rows, k - 64), dtype=torch.bfloat16, device="cuda"), w, partials)
+    with pytest.raises(ValueError, match="shape"):
+        kernel.launch(None, x, torch.empty((n + 16, k), dtype=torch.bfloat16, device="cuda"), partials)
+    reused_partials = torch.empty(
+        (splits, SplitKRouterGemvKernel.MAX_ROWS, n), dtype=torch.float32, device="cuda"
+    )
+    with pytest.raises(ValueError, match="partials must have shape"):
+        kernel.launch(None, x, w, reused_partials)
+    with pytest.raises(ValueError, match="partials must have shape"):
+        kernel.launch(
+            None,
+            x,
+            w,
+            torch.empty((splits - 1, rows, n), dtype=torch.float32, device="cuda"),
+        )
+
+    # Contiguity and unit inner-stride rejection.
+    with pytest.raises(ValueError, match="inner stride"):
+        kernel.launch(
+            None,
+            torch.empty((k, rows), dtype=torch.bfloat16, device="cuda").t(),
+            w,
+            partials,
+        )
+    with pytest.raises(ValueError, match="inner stride"):
+        kernel.launch(
+            None,
+            x,
+            torch.empty((k, n), dtype=torch.bfloat16, device="cuda").t(),
+            partials,
+        )
+    with pytest.raises(ValueError, match="contiguous"):
+        kernel.launch(
+            None,
+            x,
+            w,
+            torch.empty((splits, n, rows), dtype=torch.float32, device="cuda").transpose(1, 2),
+        )
+
+    # 16-byte base-pointer alignment rejection (with aligned row strides).
+    x_misaligned_ptr = torch.empty((rows, k + 8), dtype=torch.bfloat16, device="cuda")[:, 1 : 1 + k]
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        kernel.launch(None, x_misaligned_ptr, w, partials)
+    w_misaligned_ptr = torch.empty((n, k + 8), dtype=torch.bfloat16, device="cuda")[:, 1 : 1 + k]
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        kernel.launch(None, x, w_misaligned_ptr, partials)
+    p_misaligned_ptr = torch.empty(
+        splits * rows * n + 1, dtype=torch.float32, device="cuda"
+    )[1:].view(splits, rows, n)
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        kernel.launch(None, x, w, p_misaligned_ptr)
+
+    # 16-byte row-stride alignment rejection (with 16-byte aligned base pointers).
+    x_misaligned_stride = torch.empty((rows, k + 2), dtype=torch.bfloat16, device="cuda")[:, :k]
+    with pytest.raises(ValueError, match="row stride"):
+        kernel.launch(None, x_misaligned_stride, w, partials)
+    w_misaligned_stride = torch.empty((n, k + 2), dtype=torch.bfloat16, device="cuda")[:, :k]
+    with pytest.raises(ValueError, match="row stride"):
+        kernel.launch(None, x, w_misaligned_stride, partials)
 
 
 def test_relative_decode_contract_validation():
@@ -1284,3 +1366,190 @@ def test_relative_decode_fp32_oracle_modes(mode, split_kv, sink_1d):
     if is_window and not commit_ring:
         assert torch.equal(k_cache.view(torch.uint8), k_cache_before.view(torch.uint8))
         assert torch.equal(v_cache.view(torch.uint8), v_cache_before.view(torch.uint8))
+
+
+@pytest.mark.parametrize("split_kv", [False, True])
+def test_relative_decode_state_row_zero_commit_and_inactive_guard(split_kv):
+    """Active state_row == 0 commits KV updates matching FP32 oracle; inactive qo_len == 0 does not mutate row 0."""
+    from b12x.attention import relative_decode
+    from b12x.attention.relative_decode._preparation import scratch_specs
+    from b12x.attention.relative_decode._tuning import RelativeDecodeConfig
+    from b12x.preparation import PreparationSession, PreparedCall
+
+    torch.manual_seed(47 + int(split_kv))
+    heads, kv_heads, dim, window, rel_extent = 32, 4, 128, 1024, 1024
+    scale = dim ** -0.5
+
+    q = torch.randn((2, heads, dim), dtype=torch.bfloat16, device="cuda") * 0.25
+    new_k = torch.randn((2, kv_heads, dim), dtype=torch.bfloat16, device="cuda") * 0.25
+    new_v = torch.randn((2, kv_heads, dim), dtype=torch.bfloat16, device="cuda") * 0.25
+    bias = torch.randn((2, heads, rel_extent), dtype=torch.bfloat16, device="cuda") * 0.08
+    gate = torch.randn((2, heads, dim), dtype=torch.bfloat16, device="cuda") * 0.25
+    sink = torch.randn((2, heads), dtype=torch.bfloat16, device="cuda") * 0.8
+    out_active = torch.empty_like(q)
+    out_inactive = torch.empty_like(q)
+
+    k_cache_init = (
+        torch.randn((2, window, kv_heads, dim), dtype=torch.bfloat16, device="cuda") * 0.25
+    ).to(torch.float8_e4m3fn)
+    v_cache_init = (
+        torch.randn((2, window, kv_heads, dim), dtype=torch.bfloat16, device="cuda") * 0.25
+    ).to(torch.float8_e4m3fn)
+    k_cache_active = k_cache_init.clone()
+    v_cache_active = v_cache_init.clone()
+    k_cache_inactive = k_cache_init.clone()
+    v_cache_inactive = v_cache_init.clone()
+
+    state_rows = torch.tensor([0, 1], dtype=torch.int64, device="cuda")
+    starts = torch.tensor([1030, 145], dtype=torch.int64, device="cuda")
+    cu_active = torch.tensor([0, 1, 2], dtype=torch.int32, device="cuda")
+    # Request 0 targets state_row == 0 with qo_len == 0 (inactive); request 1 is active on row 1.
+    cu_inactive = torch.tensor([0, 0, 1], dtype=torch.int32, device="cuda")
+
+    override = RelativeDecodeConfig(
+        split_kv=split_kv,
+        max_splits=4 if split_kv else 1,
+        stage_rows=16,
+        num_stages=4,
+        num_consumer_warps=2,
+        min_tiles_per_split=2,
+    )
+
+    with PreparationSession(device="cuda", autotune=False, compile_workers=2) as session:
+        d_plan = relative_decode.plan(
+            relative_decode.Caps(
+                device="cuda",
+                num_q_heads=heads,
+                num_kv_heads=kv_heads,
+                head_dim=dim,
+                is_window=True,
+                commit_ring=True,
+                page_or_window=window,
+                window_left=window - 1,
+                rel_extent=rel_extent,
+                max_batch=2,
+                max_q_per_req=1,
+                max_total_q=2,
+            ),
+            override=override,
+        )
+
+        def _prep(state):
+            sc = [
+                torch.empty(s.shape, dtype=s.dtype, device=s.device)
+                for s in scratch_specs(state.query, state.config, q.device)
+            ]
+            kc_tmp = k_cache_init.clone()
+            vc_tmp = v_cache_init.clone()
+            b = state.bind(
+                plan=d_plan,
+                scratch=sc,
+                q=q,
+                new_k=new_k,
+                new_v=new_v,
+                k_cache=kc_tmp,
+                v_cache=vc_tmp,
+                state_rows=state_rows,
+                starts=starts,
+                cu_seqlens_q=cu_active,
+                bias=bias,
+                gate=gate,
+                sink=sink,
+                gated=out_active,
+                softmax_scale=scale,
+            )
+            return PreparedCall(run=lambda: state.run(b), output=out_active, owners=(*sc, kc_tmp, vc_tmp, b))
+
+        session.prepare((d_plan.request(name=f"decode_row0_{split_kv}", prepare_call=_prep),))
+        sc = [torch.empty(s.shape, dtype=s.dtype, device=s.device) for s in d_plan.scratch_specs()]
+
+        b_active = relative_decode.bind(
+            d_plan,
+            scratch=sc,
+            q=q,
+            new_k=new_k,
+            new_v=new_v,
+            k_cache=k_cache_active,
+            v_cache=v_cache_active,
+            state_rows=state_rows,
+            starts=starts,
+            cu_seqlens_q=cu_active,
+            bias=bias,
+            gate=gate,
+            sink=sink,
+            gated=out_active,
+            softmax_scale=scale,
+        )
+        relative_decode.run(b_active)
+
+        b_inactive = relative_decode.bind(
+            d_plan,
+            scratch=sc,
+            q=q,
+            new_k=new_k,
+            new_v=new_v,
+            k_cache=k_cache_inactive,
+            v_cache=v_cache_inactive,
+            state_rows=state_rows,
+            starts=starts,
+            cu_seqlens_q=cu_inactive,
+            bias=bias,
+            gate=gate,
+            sink=sink,
+            gated=out_inactive,
+            softmax_scale=scale,
+        )
+        relative_decode.run(b_inactive)
+
+    ref_active = _relative_decode_reference(
+        q=q,
+        new_k=new_k,
+        new_v=new_v,
+        k_cache_before=k_cache_init,
+        v_cache_before=v_cache_init,
+        starts=starts,
+        cu_seqlens_q=cu_active,
+        bias=bias,
+        gate=gate,
+        sink=sink,
+        scale=scale,
+        is_window=True,
+        page_or_window=window,
+        window_left=window - 1,
+        state_rows=state_rows,
+    )
+    assert torch.isfinite(out_active).all()
+    assert (out_active.float() - ref_active.float()).abs().max().item() < 2.5e-2
+
+    new_k_u8 = new_k.to(torch.float8_e4m3fn).view(torch.uint8)
+    new_v_u8 = new_v.to(torch.float8_e4m3fn).view(torch.uint8)
+    for r, srow in enumerate((0, 1)):
+        slot = int(starts[r].item()) % window
+        assert torch.equal(k_cache_active[srow, slot].view(torch.uint8), new_k_u8[r])
+        assert torch.equal(v_cache_active[srow, slot].view(torch.uint8), new_v_u8[r])
+
+    # Inactive request on state_row == 0 must leave row 0 untouched while row 1 commits.
+    assert torch.equal(k_cache_inactive[0].view(torch.uint8), k_cache_init[0].view(torch.uint8))
+    assert torch.equal(v_cache_inactive[0].view(torch.uint8), v_cache_init[0].view(torch.uint8))
+    slot1 = int(starts[1].item()) % window
+    assert torch.equal(k_cache_inactive[1, slot1].view(torch.uint8), new_k_u8[0])
+    assert torch.equal(v_cache_inactive[1, slot1].view(torch.uint8), new_v_u8[0])
+    ref_inactive = _relative_decode_reference(
+        q=q,
+        new_k=new_k,
+        new_v=new_v,
+        k_cache_before=k_cache_init,
+        v_cache_before=v_cache_init,
+        starts=starts,
+        cu_seqlens_q=cu_inactive,
+        bias=bias,
+        gate=gate,
+        sink=sink,
+        scale=scale,
+        is_window=True,
+        page_or_window=window,
+        window_left=window - 1,
+        state_rows=state_rows,
+    )
+    assert (out_inactive[:1].float() - ref_inactive[:1].float()).abs().max().item() < 2.5e-2
+    assert torch.equal(out_inactive[1:], torch.zeros_like(out_inactive[1:]))

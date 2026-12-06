@@ -207,6 +207,8 @@ class PreparedRelativePrefill:
             raise ValueError(f"gate shape {tuple(gate.shape)} must match q shape {tuple(q.shape)}")
         if tuple(gated.shape) != tuple(q.shape):
             raise ValueError(f"gated shape {tuple(gated.shape)} must match q shape {tuple(q.shape)}")
+        # The kernel reads bias[:, :, :caps.rel_extent] for distances 0 <= d < rel_extent
+        # while permitting wider backing tables.
         if (
             bias.ndim != 3
             or tuple(bias.shape[:2]) != (total_q, query.num_q_heads)
@@ -292,40 +294,25 @@ class PreparedRelativePrefill:
         )
 
     def run(self, binding: Binding) -> torch.Tensor:
-        cfg = self.config
-        tensors = {
-            "q": binding.q,
-            "k_cache": binding.k_cache,
-            "v_cache": binding.v_cache,
-            "page_table": binding.page_table,
-            "lengths": binding.lengths,
-            "cu_seqlens_q": binding.cu_seqlens_q,
-            "bias": binding.bias,
-            "gate": binding.gate,
-            "sink": binding.sink,
-            "gated": binding.gated,
-            "o_part": binding.o_part,
-            "lse_part": binding.lse_part,
-        }
         with torch.cuda.device(self.device):
             stream = current_cuda_stream()
             run_compiled(
                 self.programs["forward"],
                 (
                     *(
-                        kernel_operand(tensors[name], dt, align)
+                        kernel_operand(getattr(binding, name), dt, align)
                         for name, _, dt, align in _FORWARD_OPERANDS
                     ),
                     Float32(binding.softmax_scale),
                     stream,
                 ),
             )
-            if cfg.split_kv:
+            if self.config.split_kv:
                 run_compiled(
                     self.programs["merge"],
                     (
                         *(
-                            kernel_operand(tensors[name], dt, align)
+                            kernel_operand(getattr(binding, name), dt, align)
                             for name, _, dt, align in _MERGE_OPERANDS
                         ),
                         stream,

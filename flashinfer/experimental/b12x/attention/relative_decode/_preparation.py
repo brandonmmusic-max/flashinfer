@@ -229,6 +229,8 @@ class PreparedRelativeDecode:
             raise ValueError(f"new_k shape must be {expected_kv_shape}, got {tuple(new_k.shape)}")
         if tuple(new_v.shape) != expected_kv_shape:
             raise ValueError(f"new_v shape must be {expected_kv_shape}, got {tuple(new_v.shape)}")
+        # The kernel reads bias[:, :, :caps.rel_extent] for distances 0 <= d < rel_extent
+        # while permitting wider backing tables.
         if (
             bias.ndim != 3
             or tuple(bias.shape[:2]) != (total_q, query.num_q_heads)
@@ -351,45 +353,25 @@ class PreparedRelativeDecode:
         )
 
     def run(self, binding: Binding) -> torch.Tensor:
-        cfg = self.config
-        tensors = {
-            "q": binding.q,
-            "new_k": binding.new_k,
-            "new_v": binding.new_v,
-            "k_cache": binding.k_cache,
-            "v_cache": binding.v_cache,
-            "staged_k": binding.staged_k,
-            "staged_v": binding.staged_v,
-            "page_table": binding.page_table,
-            "state_rows": binding.state_rows,
-            "starts": binding.starts,
-            "cu_seqlens_q": binding.cu_seqlens_q,
-            "bias": binding.bias,
-            "gate": binding.gate,
-            "sink": binding.sink,
-            "gated": binding.gated,
-            "o_part": binding.o_part,
-            "lse_part": binding.lse_part,
-        }
         with torch.cuda.device(self.device):
             stream = current_cuda_stream()
             run_compiled(
                 self.programs["forward"],
                 (
                     *(
-                        kernel_operand(tensors[name], dt, align)
+                        kernel_operand(getattr(binding, name), dt, align)
                         for name, _, dt, align in _FORWARD_OPERANDS
                     ),
                     Float32(binding.softmax_scale),
                     stream,
                 ),
             )
-            if cfg.split_kv:
+            if self.config.split_kv:
                 run_compiled(
                     self.programs["merge"],
                     (
                         *(
-                            kernel_operand(tensors[name], dt, align)
+                            kernel_operand(getattr(binding, name), dt, align)
                             for name, _, dt, align in _MERGE_OPERANDS
                         ),
                         stream,

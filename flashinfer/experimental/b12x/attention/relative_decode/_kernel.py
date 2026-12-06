@@ -28,12 +28,12 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int32, Uint32, const_expr
-from cutlass._mlir.dialects import llvm
-from cutlass.cutlass_dsl import Int64, T, dsl_user_op
+from cutlass.cutlass_dsl import Int64
 from cutlass.cute.nvgpu import cpasync
 
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
+    ld_global_nc_u16_zext_u32,
     ld_global_nc_u32,
     ld_global_nc_v2_u32,
     ld_global_v4_f32,
@@ -54,7 +54,6 @@ from b12x._lib.intrinsics.packed import (
     fp8x4_e4m3_to_bfloat2x2_native_sm120,
     pack_f32x2_to_bfloat2,
 )
-from b12x.attention._shared.cute import copy as cute_copy
 from b12x.attention.paged.forward_paged import (
     _assume_paged_kv_tma_source_aligned,
     _assume_tensor_aligned,
@@ -68,27 +67,10 @@ from b12x.attention.paged.forward_paged import (
     _paged_kv_tma_plane_stage_layout,
 )
 
+from .._shared._relative_constants import SMEM_LIMIT, default_max_splits
+
 LOG2_E = 1.4426950408889634
 LN_2 = 0.6931471805599453
-SMEM_LIMIT = 99 * 1024
-
-
-@dsl_user_op
-def _ld_global_nc_u16(base_ptr: Int64, *, loc=None, ip=None) -> Uint32:
-    """Load 16 bits from read-only global memory (.nc), zero-extended to u32."""
-    return Uint32(
-        llvm.inline_asm(
-            T.i32(),
-            [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
-            "ld.global.nc.u16 $0, [$1];",
-            "=r,l",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
 
 
 @cute.jit
@@ -237,10 +219,10 @@ def _scale_bias_mask_subtile(
                 r1 = row_slot * 2 + 1
                 r4 = row_slot * 2 + 4
                 r5 = row_slot * 2 + 5
-                b0 = u32_as_f32(_ld_global_nc_u16(bptr + Int64(d0) * Int64(2)) << Uint32(16))
-                b1 = u32_as_f32(_ld_global_nc_u16(bptr + Int64(d0 - Int32(1)) * Int64(2)) << Uint32(16))
-                b4 = u32_as_f32(_ld_global_nc_u16(bptr + Int64(d0 - Int32(8)) * Int64(2)) << Uint32(16))
-                b5 = u32_as_f32(_ld_global_nc_u16(bptr + Int64(d0 - Int32(9)) * Int64(2)) << Uint32(16))
+                b0 = u32_as_f32(ld_global_nc_u16_zext_u32(bptr + Int64(d0) * Int64(2)) << Uint32(16))
+                b1 = u32_as_f32(ld_global_nc_u16_zext_u32(bptr + Int64(d0 - Int32(1)) * Int64(2)) << Uint32(16))
+                b4 = u32_as_f32(ld_global_nc_u16_zext_u32(bptr + Int64(d0 - Int32(8)) * Int64(2)) << Uint32(16))
+                b5 = u32_as_f32(ld_global_nc_u16_zext_u32(bptr + Int64(d0 - Int32(9)) * Int64(2)) << Uint32(16))
                 frag_S[0, 0, r0] = frag_S[0, 0, r0] * sm_scale + b0
                 frag_S[0, 0, r1] = frag_S[0, 0, r1] * sm_scale + b1
                 frag_S[0, 0, r4] = frag_S[0, 0, r4] * sm_scale + b4
@@ -267,7 +249,7 @@ def _scale_bias_mask_subtile(
                 if any_biased:
                     dist = causal_hi[row_slot] - key_abs
                     if dist < Int32(rel_extent):
-                        b_u32 = _ld_global_nc_u16(bias_ptr[row_slot] + Int64(dist) * Int64(2))
+                        b_u32 = ld_global_nc_u16_zext_u32(bias_ptr[row_slot] + Int64(dist) * Int64(2))
                         s = s + u32_as_f32(b_u32 << Uint32(16))
                 frag_S[0, 0, reg_id] = s
             else:
@@ -347,7 +329,7 @@ class RelativeDecodeKernel:
     ):
         if head_dim != 128:
             raise ValueError("RelativeDecodeKernel requires head_dim == 128")
-        if stage_rows not in (16, 32) or page_or_window % stage_rows != 0:
+        if stage_rows != 16 or page_or_window % stage_rows != 0:
             raise ValueError(f"unsupported stage_rows={stage_rows} for page_or_window={page_or_window}")
         if max_q_per_req < 1 or max_q_per_req > 16:
             raise ValueError("max_q_per_req must be in 1..16")
@@ -912,7 +894,7 @@ class RelativeDecodeKernel:
                     st_shared_v4_u32(v_smem0 + swiz_off, ve0, ve1, ve2, ve3)
                     if const_expr(self.is_window):
                         if const_expr(self.commit_ring):
-                            if state_row > Int64(0):
+                            if state_row >= Int64(0):
                                 rslot = Int64((start + tok) % Int32(self.page_or_window))
                                 st_global_v4_u32(
                                     k_cache_base + state_row * k_s0 + rslot * k_s1 + k_h_off + col_fp8,
@@ -1020,7 +1002,7 @@ class RelativeDecodeKernel:
                             if has_mass and d_star > Float32(0.0):
                                 lse_val = m_star + cute.math.log2(d_star, fastmath=True) * Float32(LN_2)
                                 sink_row = cutlass.select_(mSink.shape[0] > Int32(1), q_row, Int32(0))
-                                s_u32 = _ld_global_nc_u16(
+                                s_u32 = ld_global_nc_u16_zext_u32(
                                     get_ptr_as_int64(
                                         mSinkBytes,
                                         Int64(sink_row) * Int64(mSink.stride[0]) * Int64(2) + Int64(head) * Int64(2),
@@ -1097,7 +1079,7 @@ class RelativeDecodeKernel:
                                 if has_mass and d_star > Float32(0.0):
                                     lse_val = m_star + cute.math.log2(d_star, fastmath=True) * Float32(LN_2)
                                     sink_row = cutlass.select_(mSink.shape[0] > Int32(1), q_row, Int32(0))
-                                    s_u32 = _ld_global_nc_u16(
+                                    s_u32 = ld_global_nc_u16_zext_u32(
                                         get_ptr_as_int64(
                                             mSinkBytes,
                                             Int64(sink_row) * Int64(mSink.stride[0]) * Int64(2) + Int64(head) * Int64(2),
@@ -1190,7 +1172,7 @@ class RelativeDecodeKernel:
                                 if has_mass and d_star > Float32(0.0):
                                     lse_val = m_star + cute.math.log2(d_star, fastmath=True) * Float32(LN_2)
                                     sink_row = cutlass.select_(mSink.shape[0] > Int32(1), q_row, Int32(0))
-                                    s_u32 = _ld_global_nc_u16(
+                                    s_u32 = ld_global_nc_u16_zext_u32(
                                         get_ptr_as_int64(
                                             mSinkBytes,
                                             Int64(sink_row) * Int64(mSink.stride[0]) * Int64(2) + Int64(head) * Int64(2),
@@ -1485,7 +1467,7 @@ class RelativeDecodeMergeKernel:
                 lse = m_row + cute.math.log2(s_row, fastmath=True) * Float32(LN_2)
                 mSinkBytes = cute.flatten(cute.recast_tensor(mSink, cutlass.Uint8))
                 sink_row = cutlass.select_(mSink.shape[0] > Int32(1), q_row, Int32(0))
-                s_u32 = _ld_global_nc_u16(
+                s_u32 = ld_global_nc_u16_zext_u32(
                     get_ptr_as_int64(
                         mSinkBytes,
                         Int64(sink_row) * Int64(mSink.stride[0]) * Int64(2) + Int64(head) * Int64(2),
@@ -1526,10 +1508,9 @@ class RelativeDecodeMergeKernel:
             )
 
 
-def default_max_splits(num_reqs: int, num_kv_heads: int, num_sms: int = 188, cap: int = 32) -> int:
-    """Split budget that fits in one wave on SM120 without oversubscribing."""
-    ctas = max(int(num_reqs) * int(num_kv_heads), 1)
-    return int(max(1, min(cap, num_sms // ctas)))
-
-
-__all__ = ["RelativeDecodeKernel", "RelativeDecodeMergeKernel", "default_max_splits"]
+__all__ = [
+    "RelativeDecodeKernel",
+    "RelativeDecodeMergeKernel",
+    "SMEM_LIMIT",
+    "default_max_splits",
+]

@@ -648,6 +648,9 @@ def _prepare_weights(
                 raise ValueError(
                     "ModelOpt NVFP4 A4/A8 preparation requires activation scales"
                 )
+            # Raw W8A8-MXFP8 checkpoints without calibrated activation scales use
+            # scalar (0-D) unit scales so prepare_b12x_fp4_moe_weights and the
+            # single-scale MoE dispatch path see numel() == 1.
             scale_shape = (
                 ()
                 if plan.source.format.value == "mxfp8_e8m0_k32"
