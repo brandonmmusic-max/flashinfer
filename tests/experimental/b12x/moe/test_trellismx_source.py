@@ -793,25 +793,38 @@ def test_validate_codebook_bits_procedural_npk_matches_npk_rates() -> None:
 def test_p8_per_expert_rates_reject_scalar_k5_and_allow_uniform_k5() -> None:
     """Per-expert P8 kernels accept only the 4-rate set (K2/p25/K3/K4); K5 is uniform-only."""
 
+    from b12x.moe._shared.kernels.dynamic.kernel import MoEDynamicKernelBackend
     from b12x.moe._shared.kernels.trellis_ring import (
         TRELLIS_RATE_P25,
         TrellisRateDescriptor,
     )
     from b12x.moe._shared.p8.kernels import (
+        direct_m32_fc2,
         fc2_k5_funnel,
         grouped_fc2_grid376,
         npk_decode,
         p8_small_m,
+        policy_m32_fc1,
+        policy_m32_fc2,
+        route_hoist_dynamic,
+        route_hoist_k5,
         route_hoist_prefill,
     )
+    from b12x.moe._shared.p8.options import GLM53_SERVING_OPTIONS
+    from b12x.moe._shared.p8.plan import P8ProgramSpec
 
     assert not hasattr(npk_decode, "packed_decode_npk2_to_e4m3x8")
 
     constructors = (
         p8_small_m.P8SmallMPhase2Kernel,
         fc2_k5_funnel.P8SmallMPhase2Kernel,
+        direct_m32_fc2.P8DirectM32FC2Kernel,
         route_hoist_prefill.P8CoupledPrefillFC1Kernel,
         grouped_fc2_grid376.P8CoupledPrefillFC2Kernel,
+        policy_m32_fc1.P8CoupledPrefillFC1Kernel,
+        policy_m32_fc2.P8CoupledPrefillFC2Kernel,
+        route_hoist_k5.P8H128FC1Kernel,
+        lambda **kw: route_hoist_k5.P8H128NarrowFC1Kernel(64, **kw),
     )
     for cls in constructors:
         # Uniform K5 is supported.
@@ -830,6 +843,42 @@ def test_p8_per_expert_rates_reject_scalar_k5_and_allow_uniform_k5() -> None:
             cls(trellis_bits=5, per_expert_rates=True)
         with pytest.raises(ValueError, match="K5"):
             cls(trellis_bits=TrellisRateDescriptor.scalar(5), per_expert_rates=True)
+
+    # Central P8ProgramSpec and P8DynamicKernelBackend reject multi-rate sets with K5.
+    uniform_spec = P8ProgramSpec.from_options(GLM53_SERVING_OPTIONS, rate_set=("k5",))
+    assert uniform_spec.rate_set == ("k5",)
+    assert uniform_spec.scale_sandwich is True
+    with pytest.raises(ValueError, match="K5"):
+        P8ProgramSpec.from_options(GLM53_SERVING_OPTIONS, rate_set=("k4", "k5"))
+    with pytest.raises(ValueError, match="K5"):
+        route_hoist_dynamic.P8DynamicKernelBackend(
+            32,
+            (16, 128),
+            quant_recipe="w4a8_trellis",
+            trellis_codebook="procedural_npk",
+            w4a8_repacked=True,
+            trellis_rate_set=("k4", "k5"),
+        )
+
+    # Non-P8 w4a8_mx materialized direct routing remains M16-only (rejects (32, 128)).
+    with pytest.raises(ValueError, match="M16-only"):
+        MoEDynamicKernelBackend(
+            32,
+            (32, 128),
+            quant_recipe="w4a8_mx",
+            w4a8_repacked=True,
+            direct_routing=True,
+            materialize_intermediate=True,
+        )
+    non_p8_m16 = MoEDynamicKernelBackend(
+        32,
+        (16, 128),
+        quant_recipe="w4a8_mx",
+        w4a8_repacked=True,
+        direct_routing=True,
+        materialize_intermediate=True,
+    )
+    assert non_p8_m16.w4a8_m1_materialized is True
 
 
 # --------------------------------------------------------------------------- #

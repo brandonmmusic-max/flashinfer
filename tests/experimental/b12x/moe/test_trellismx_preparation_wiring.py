@@ -251,6 +251,7 @@ def _spy_with_full_signature(monkeypatch, record):
         trellis_pre_quantized_a=False,
         planned_tile_m=None,
         planned_num_tokens=None,
+        use_pdl=False,
     ):
         record.append(
             dict(

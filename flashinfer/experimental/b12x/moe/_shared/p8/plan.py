@@ -87,6 +87,11 @@ class P8ProgramSpec:
             normalized = normalize_rate_set((f"k{int(self.trellis_bits)}",))
         else:
             normalized = normalize_rate_set(self.rate_set)
+        if len(normalized) > 1 and "k5" in normalized:
+            raise ValueError(
+                "P8 per-expert rates support only K2, p25, K3, and K4 "
+                f"(rate codes 0..3); K5 requires a uniform-rate stream, got {normalized!r}"
+            )
         bits = rate_set_bits(normalized)
         resolved_bits = (
             (max_tile_u32(normalized) + 7) // 8 if bits is None else bits
@@ -119,7 +124,7 @@ class P8ProgramSpec:
             swiglu_limit=swiglu_limit,
             full_coupled=full_coupled,
             scale_sandwich=(
-                not full_coupled if scale_sandwich is None else bool(scale_sandwich)
+                bool(full_coupled) if scale_sandwich is None else bool(scale_sandwich)
             ),
             mac_override=options.mac_override,
             deterministic_output=options.deterministic_output,

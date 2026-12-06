@@ -54,6 +54,11 @@ class P8CoupledPrefillFC1Kernel(P8H128FC1Kernel):
             raise ValueError(
                 "coupled P8 FC1 supports K2, K3, K4, K5 or p25 streams"
             )
+        if bool(per_expert_rates) and rate.operands_per_symbol == 1 and rate.symbol_bits == 5:
+            raise ValueError(
+                "P8 per-expert rates support only K2, p25, K3, and K4 "
+                "(rate codes 0..3); K5 requires a uniform-rate stream"
+            )
         super().__init__(full_coupled=True, trellis_bits=rate)
         self.per_expert_rates = bool(per_expert_rates)
         # GateFP16+upFP16 and transformedFP32 each occupy 512 bytes/row.

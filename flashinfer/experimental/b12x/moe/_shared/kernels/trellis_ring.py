@@ -37,16 +37,8 @@ class TrellisRateDescriptor:
         return cls(5, 2)
 
     @property
-    def bits_per_weight(self) -> float:
-        return self.symbol_bits / self.operands_per_symbol
-
-    @property
     def tile_u32(self) -> int:
         return 256 * self.symbol_bits // (32 * self.operands_per_symbol)
-
-    @property
-    def lane_bits(self) -> float:
-        return 8 * self.symbol_bits / self.operands_per_symbol
 
 
 TRELLIS_RATE_P25 = TrellisRateDescriptor.pair25()

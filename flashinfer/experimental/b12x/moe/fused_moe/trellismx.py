@@ -615,6 +615,10 @@ def encode_csf_scale_plane(
     if grid.dtype != torch.uint8 or grid.ndim != 3:
         raise ValueError("CSF encode requires a uint8 [E, rows, columns] grid")
     segments, rows, columns = grid.shape
+    if rows * columns >= (1 << 24):
+        raise ValueError(
+            f"CSF encode requires rows * columns < 2^24 for 24-bit exception positions; got {rows} * {columns}"
+        )
     if tuple(bases.shape) != (segments, rows) or bases.dtype != torch.uint8:
         raise ValueError(
             f"CSF encode requires uint8 bases {(segments, rows)}; got "

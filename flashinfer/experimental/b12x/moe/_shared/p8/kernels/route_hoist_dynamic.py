@@ -1761,6 +1761,11 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
 
         self.trellis_rate_set = normalize_rate_set(trellis_rate_set)
         self.p8_per_expert_rates = len(self.trellis_rate_set) > 1
+        if self.p8_per_expert_rates and "k5" in self.trellis_rate_set:
+            raise ValueError(
+                "P8 per-expert rates support only K2, p25, K3, and K4 "
+                f"(rate codes 0..3); K5 requires a uniform-rate stream, got {self.trellis_rate_set!r}"
+            )
         scalar_bits = rate_set_bits(self.trellis_rate_set)
         layout_bits = (
             (max_tile_u32(self.trellis_rate_set) + 7) // 8
@@ -1791,7 +1796,6 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
             and self.mma_tiler_mn == (16, 128)
             and self.p8_fc1_tile_n == 128
             and self.deterministic_output
-            and not getattr(self, "p8_input_prequant_diagnostic", False)
             and not getattr(
                 self.materialized_phase1_kernel, "p8_a_swizzle_rotate", False
             )
@@ -1808,7 +1812,6 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
             and self.p8_per_expert_rates
             and self.deterministic_output
             and not getattr(self, "p8_down_remainder", False)
-            and not getattr(self, "p8_input_prequant_diagnostic", False)
             and self.p8_m16_phase1_kernel is not None
             and self.p8_m16_phase2_kernel is not None
             and int(getattr(self.materialized_phase1_kernel, "p8_intermediate", 0)) >= 256
@@ -1834,7 +1837,6 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
             and self.external_materialized_fc2
             and not self.nvfp4_split_materialized
             and not getattr(self, "p8_down_remainder", False)
-            and not getattr(self, "p8_input_prequant_diagnostic", False)
             and not getattr(
                 self.materialized_phase1_kernel, "p8_down_remainder", False
             )
@@ -2320,36 +2322,6 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
                 )
                 if (m1_lane_id & Int32(7)) == Int32(0):
                     m1_blk_idx = m1_h512 * Int32(16) + Int32(quarter * 4) + m1_group
-                    if cutlass.const_expr(self.p8_input_prequant_diagnostic):
-                        # Exact diagnostic contract, logical order:
-                        #   f32[0:32]   raw K32 block 40
-                        #   f32[32:64]  block 40 * quantizer inv_scale
-                        #   f32[64:96]  raw K32 block 62
-                        #   f32[96:128] block 62 * quantizer inv_scale
-                        # Capture happens after quantization so the
-                        # observed payload arithmetic is not changed.
-                        assert trellis_lut is not None
-                        if m1_blk_idx == Int32(40) or m1_blk_idx == Int32(62):
-                            trace_base = Int32(0)
-                            if m1_blk_idx == Int32(62):
-                                trace_base = Int32(64)
-                            trace_inv_scale = ue8m0_to_output_scale(m1_scale_byte)
-                            for trace_elem in cutlass.range_constexpr(32):
-                                st_global_f32(
-                                    get_ptr_as_int64(
-                                        trellis_lut,
-                                        (trace_base + Int32(trace_elem)) * Int32(4),
-                                    ),
-                                    m1_values[trace_elem],
-                                )
-                                st_global_f32(
-                                    get_ptr_as_int64(
-                                        trellis_lut,
-                                        (trace_base + Int32(32 + trace_elem))
-                                        * Int32(4),
-                                    ),
-                                    m1_values[trace_elem] * trace_inv_scale,
-                                )
                     m1_block_start = m1_blk_idx * Int32(32)
                     for pair in cutlass.range_constexpr(4):
                         packed64 = (
@@ -2721,13 +2693,13 @@ class P8DynamicKernelBackend(MoEDynamicKernelBackend):
             )
 
             self.materialized_phase1_kernel = P8GroupedM16FC1Kernel(
-                trellis_bits=self.trellis_layout_rate
+                trellis_bits=self.trellis_layout_rate,
+                per_expert_rates=self.p8_per_expert_rates,
             )
             self.materialized_phase2_kernel = P8GroupedM16FC2Kernel(
-                trellis_bits=self.trellis_layout_rate
+                trellis_bits=self.trellis_layout_rate,
+                per_expert_rates=self.p8_per_expert_rates,
             )
-            self.materialized_phase1_kernel.per_expert_rates = self.p8_per_expert_rates
-            self.materialized_phase2_kernel.per_expert_rates = self.p8_per_expert_rates
             if self.p8_per_expert_rates and self.p8_full_coupled:
                 self.p8_m16_phase1_kernel = P8GroupedM16CoupledFC1Kernel(
                     full_coupled=True,

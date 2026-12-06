@@ -532,11 +532,6 @@ class MoEDynamicKernelBackend:
         # subclass turns on, so the base class keeps the shared forms.
         self.p8_route_ids = bool(getattr(self, "p8_route_ids", False))
         self.p8_producer_split = bool(getattr(self, "p8_producer_split", False))
-        # Opt-in closure diagnostic only. The P8 wrapper may enable this on a
-        # dedicated compiled arm and provide a 512-byte carrier through the
-        # otherwise compile-time-dead NPK trellis_lut operand. The ordinary
-        # serving specialization leaves it false and emits no trace stores.
-        self.p8_input_prequant_diagnostic = False
         if self.p8_full_coupled and not self.p8_scale_sandwich:
             raise ValueError("full-coupled P8 requires the scale sandwich")
         if self.p8_full_coupled and self.trellis_identity_boundary:
@@ -582,7 +577,10 @@ class MoEDynamicKernelBackend:
             self.w4a8_repacked
             and self.direct_routing
             and self.materialize_intermediate
-            and mma_tiler_mn in {(16, 128), (32, 128)}
+            and (
+                mma_tiler_mn == (16, 128)
+                or (self.p8_small_m and mma_tiler_mn == (32, 128))
+            )
         )
         self.w4a8_m16_materialized = bool(
             self.w4a8_repacked
@@ -895,8 +893,13 @@ class MoEDynamicKernelBackend:
                 not self.materialize_intermediate
                 or (
                     self.w4a8_repacked
-                    and (quant_recipe == "w4a8_mx" or self.p8_small_m)
-                    and mma_tiler_mn in {(16, 128), (32, 128)}
+                    and (
+                        (quant_recipe == "w4a8_mx" and mma_tiler_mn == (16, 128))
+                        or (
+                            self.p8_small_m
+                            and mma_tiler_mn in {(16, 128), (32, 128)}
+                        )
+                    )
                 )
             )
         ):
@@ -1371,6 +1374,11 @@ class MoEDynamicKernelBackend:
         )
         fixed = (
             sc_fixed_bytes  # sC (bf16 epi; aliases sB_up when sc_aliases_sb_up)
+            + (
+                self.epi_tile[0] * self.tile_shape_mnk[1] * 4
+                if self.trellis_fp32_boundary
+                else 0
+            )
             + 2 * (self.num_mma_warps + 1) * 32 * 4  # route caches
             + self.tile_shape_mnk[0] * 8  # scatter caches
             + 8 * 8

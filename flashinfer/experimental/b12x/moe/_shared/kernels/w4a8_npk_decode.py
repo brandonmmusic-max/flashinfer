@@ -25,12 +25,10 @@ from b12x.moe._shared.kernels.npk_state_law import (
     NPK_RATES,
     npk_decode_ring3,
     npk_decode_states_reference,
-    npk_pair_words_both,
     packed_decode_npk_to_e4m3x8,
 )
 from b12x.moe._shared.kernels.w4a8_trellis_decode import (
     _w4a8_trellis_pair_words,
-    _w4a8_trellis_pair_words_both,
 )
 from b12x.moe._shared.trellis_codebooks import LUT_E4M3, PROCEDURAL_NPK
 
@@ -109,32 +107,6 @@ def _w4a8_npk_pair_words(
     return own, peer
 
 
-@cute.jit
-def _w4a8_npk_pair_words_both(
-    smem_base: Int32,
-    lane: Int32,
-    base0_u32: Int32,
-    base1_u32: Int32,
-    ia: Int32,
-    ib: Int32,
-    s2: Int32,
-    bits: cutlass.Constexpr,
-):
-    """(b0, b1) QMMA words for both n8 halves of one N16 tile and one K32."""
-
-    return npk_pair_words_both(smem_base, lane, base0_u32, base1_u32, ia, ib, s2, bits)
-
-
-__all__ = [
-    "E4M3_MAX",
-    "NPK_BITS",
-    "NPK_RATES",
-    "PROCEDURAL_NPK",
-    "npk_decode_states_reference",
-    "packed_decode_npk_to_e4m3x8",
-]
-
-
 # ---------------------------------------------------------------------------
 # Compile-time codebook dispatch
 #
@@ -184,39 +156,11 @@ def _w4a8_trellis_pair_words_codebook(
     return own, peer
 
 
-@cute.jit
-def _w4a8_trellis_pair_words_both_codebook(
-    smem_base: Int32,
-    lane: Int32,
-    base0_u32: Int32,
-    base1_u32: Int32,
-    ia: Int32,
-    ib: Int32,
-    s2: Int32,
-    bits: cutlass.Constexpr,
-    lut_addr: Int64,
-    codebook: cutlass.Constexpr = LUT_E4M3,
-    lut_in_smem: cutlass.Constexpr = True,
-    direct_lut: cutlass.Constexpr = False,
-):
-    """(b0, b1) QMMA words for both n8 halves of one N16 tile, by codebook."""
-
-    if cutlass.const_expr(codebook == PROCEDURAL_NPK):
-        own_lo, peer_lo, own_hi, peer_hi = _w4a8_npk_pair_words_both(
-            smem_base, lane, base0_u32, base1_u32, ia, ib, s2, bits
-        )
-    else:
-        own_lo, peer_lo, own_hi, peer_hi = _w4a8_trellis_pair_words_both(
-            smem_base,
-            lane,
-            base0_u32,
-            base1_u32,
-            ia,
-            ib,
-            s2,
-            bits,
-            lut_addr,
-            lut_in_smem,
-            direct_lut,
-        )
-    return own_lo, peer_lo, own_hi, peer_hi
+__all__ = [
+    "E4M3_MAX",
+    "NPK_BITS",
+    "NPK_RATES",
+    "PROCEDURAL_NPK",
+    "npk_decode_states_reference",
+    "packed_decode_npk_to_e4m3x8",
+]

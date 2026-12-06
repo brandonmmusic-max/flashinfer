@@ -65,9 +65,11 @@ class P8CoupledPrefillFC2Kernel(P8SmallMPhase2Kernel):
                 "coupled P8 FC2 supports K2, K3, K4, K5 or p25 streams"
             )
         super().__init__(
-            scale_sandwich=True, full_coupled=True, trellis_bits=rate
+            scale_sandwich=True,
+            full_coupled=True,
+            trellis_bits=rate,
+            per_expert_rates=per_expert_rates,
         )
-        self.per_expert_rates = bool(per_expert_rates)
         if (self.tile_m, self.tile_n, self.source_tile_m) != (32, 128, 32):
             raise ValueError("coupled P8 prefill FC2 requires exact M32/N128")
         # 3 stages at K4 occupy 38,784 B (<= 48 KiB at 2 CTAs/SM = 376 CTAs),

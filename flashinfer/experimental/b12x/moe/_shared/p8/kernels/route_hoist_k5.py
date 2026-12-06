@@ -258,6 +258,11 @@ class P8H128NarrowFC1Kernel(P8W4A8MaterializedPhase1Kernel):
             rate = TrellisRateDescriptor.scalar(trellis_bits)
         if rate != TRELLIS_RATE_P25 and rate.symbol_bits not in (2, 3, 4, 5):
             raise ValueError("P8 narrow FC1 supports K2, K3, K4, K5 or p25 streams")
+        if bool(per_expert_rates) and rate.operands_per_symbol == 1 and rate.symbol_bits == 5:
+            raise ValueError(
+                "P8 per-expert rates support only K2, p25, K3, and K4 "
+                "(rate codes 0..3); K5 requires a uniform-rate stream"
+            )
         self.trellis_rate = rate
         self.trellis_symbol_bits = rate.symbol_bits
         self.trellis_operands_per_symbol = rate.operands_per_symbol
@@ -3867,6 +3872,11 @@ class P8H128FC1Kernel(P8H128NarrowFC1Kernel):
             rate = TrellisRateDescriptor.scalar(trellis_bits)
         if rate != TRELLIS_RATE_P25 and rate.symbol_bits not in (2, 3, 4, 5):
             raise ValueError("P8 H128 FC1 supports K2, K3, K4, K5 or p25 streams")
+        if bool(per_expert_rates) and rate.operands_per_symbol == 1 and rate.symbol_bits == 5:
+            raise ValueError(
+                "P8 per-expert rates support only K2, p25, K3, and K4 "
+                "(rate codes 0..3); K5 requires a uniform-rate stream"
+            )
         self.trellis_rate = rate
         self.trellis_symbol_bits = rate.symbol_bits
         self.trellis_operands_per_symbol = rate.operands_per_symbol

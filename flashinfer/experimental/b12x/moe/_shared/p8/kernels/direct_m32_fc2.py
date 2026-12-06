@@ -120,6 +120,11 @@ class P8SmallMPhase2Kernel(P8W4A8MaterializedPhase2Kernel):
             raise ValueError(
                 "P8 small-M FC2 supports K2, K3, K4, K5 or p25 streams"
             )
+        if bool(per_expert_rates) and rate.operands_per_symbol == 1 and rate.symbol_bits == 5:
+            raise ValueError(
+                "P8 per-expert rates support only K2, p25, K3, and K4 "
+                "(rate codes 0..3); K5 requires a uniform-rate stream"
+            )
         self.source_halves = 1
         self.deterministic_output = True
         self.w4a8_trellis = True

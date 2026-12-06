@@ -114,6 +114,8 @@ def decode_row_base_csf_plane(
         flat_idx = exc_index.to(device=dev, dtype=torch.int64)
         if int(flat_idx.min().item()) < 0 or int(flat_idx.max().item()) >= rows * cols:
             raise ValueError("row-base CSF exception index out of bounds")
+        if flat_idx.numel() > 1 and bool((flat_idx[1:] <= flat_idx[:-1]).any()):
+            raise ValueError("row-base CSF exception indices must be strictly increasing")
         out.reshape(-1)[flat_idx] = exceptions.to(dev)
     return out.reshape(target).contiguous()
 

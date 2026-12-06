@@ -161,7 +161,13 @@ def test_program_spec_from_options() -> None:
     assert serving.rate_set == ("k2", "p25", "k3", "k4")
     assert serving.trellis_bits == 4
     assert serving.full_coupled is True
-    assert serving.scale_sandwich is False
+    assert serving.scale_sandwich is True
+    uncoupled = P8ProgramSpec.from_options(
+        GLM53_PER_EXPERT_SERVING_OPTIONS,
+        rate_set=("k4",),
+        full_coupled=False,
+    )
+    assert uncoupled.scale_sandwich is False
     assert serving.compact_input_storage is True
     assert serving.p8_down_remainder is False
     assert serving.p8_dx2_rowpack is True
