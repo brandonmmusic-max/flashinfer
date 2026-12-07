@@ -41,10 +41,13 @@ from b12x._lib.intrinsics.atomics import (
     st_shared_u32,
 )
 from b12x._lib.intrinsics.packed import (
+    bfloat2_hmax2,
     byte_perm,
+    fp8x4_e4m3_to_half2x2,
     mxfp8_pair_to_bf16x2_sm120,
     nvfp4_pair_to_bf16x2_sm120,
     pack_f32x2_to_bfloat2,
+    pack_f32x2_to_half2,
 )
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
@@ -71,7 +74,11 @@ from b12x._lib.intrinsics.conversion import (
 )
 from b12x._lib.intrinsics.math import fabs_f32, fmax_f32, fmin_f32, rcp_approx_ftz
 from b12x._lib.intrinsics.constants import mma_m16n8k16_f32_bf16
-from b12x._lib.intrinsics.mma import mma_m16n8k32_f32_e4m3, mxfp8_mma_m16n8k32_f32_e4m3
+from b12x._lib.intrinsics.mma import (
+    f16_mma_m16n8k16_f32,
+    mma_m16n8k32_f32_e4m3,
+    mxfp8_mma_m16n8k32_f32_e4m3,
+)
 
 from .decode_math import (
     EPILOGUE_FINAL_BF16,
@@ -97,7 +104,11 @@ from .decode_math import (
     s7_epilogue,
 )
 from .io_mg import io_issue_gather_dsv4_nope, io_issue_gather_glm_mg
-from .smem_mg import get_prefill_mg_shared_storage_cls, make_smem_layout_mg
+from .smem_mg import (
+    _MATH_WARPS,
+    get_prefill_mg_shared_storage_cls,
+    make_smem_layout_mg,
+)
 from .traits import (
     ComputeMode,
     ModelType,
@@ -1799,25 +1810,28 @@ def s4_exp_rescale_pack_dsv41_mg2(
     gid = lane >> Int32(2)
     tid = lane & Int32(3)
 
+    half_warp_reduce_bytes = (_MATH_WARPS // 2) * hpb * 4
     reduce_lane_head_addr = reduce_addr + gid * Int32(4)
     w_addr = reduce_lane_head_addr + tid * Int32(hpb * 4)
     bmax00 = fmax_f32(
         ld_shared_f32_offset(w_addr, 0),
-        ld_shared_f32_offset(w_addr, 4 * hpb * 4),
+        ld_shared_f32_offset(w_addr, half_warp_reduce_bytes),
     )
     if cutlass.const_expr(hi0):
         bmax01 = fmax_f32(
             ld_shared_f32_offset(w_addr, 8 * 4),
-            ld_shared_f32_offset(w_addr, 4 * hpb * 4 + 8 * 4),
+            ld_shared_f32_offset(w_addr, half_warp_reduce_bytes + 8 * 4),
         )
     if cutlass.const_expr(two):
         bmax10 = fmax_f32(
             ld_shared_f32_offset(w_addr, reduce_group_bytes),
-            ld_shared_f32_offset(w_addr, reduce_group_bytes + 4 * hpb * 4),
+            ld_shared_f32_offset(w_addr, reduce_group_bytes + half_warp_reduce_bytes),
         )
         bmax11 = fmax_f32(
             ld_shared_f32_offset(w_addr, reduce_group_bytes + 8 * 4),
-            ld_shared_f32_offset(w_addr, reduce_group_bytes + 4 * hpb * 4 + 8 * 4),
+            ld_shared_f32_offset(
+                w_addr, reduce_group_bytes + half_warp_reduce_bytes + 8 * 4
+            ),
         )
     bmax00 = fmax_f32(bmax00, cute.arch.shuffle_sync_bfly(bmax00, offset=2))
     if cutlass.const_expr(hi0):
@@ -3295,28 +3309,33 @@ def s4_online_softmax_mg2(
     cute.arch.barrier(**bar_kw)
 
     reduce_lane_head_addr = reduce_addr + gid * Int32(4)
-    if cutlass.const_expr(n_warps == 8):
+    if cutlass.const_expr(n_warps == _MATH_WARPS):
         # Each 4-lane quad (tid in 0..3) shares gid; split the 8 per-warp maxes
         # across the 4 lanes (2 LDS/head instead of 8) and butterfly-reduce.
         # IEEE-754 max.f32 is commutative/associative -> bit-identical bmax.
+        half_warp_reduce_bytes = (_MATH_WARPS // 2) * hpb * 4
         w_addr = reduce_lane_head_addr + tid * Int32(hpb * 4)
         bmax00 = fmax_f32(
             ld_shared_f32_offset(w_addr, 0),
-            ld_shared_f32_offset(w_addr, 4 * hpb * 4),
+            ld_shared_f32_offset(w_addr, half_warp_reduce_bytes),
         )
         if cutlass.const_expr(hi0):
             bmax01 = fmax_f32(
                 ld_shared_f32_offset(w_addr, 8 * 4),
-                ld_shared_f32_offset(w_addr, 4 * hpb * 4 + 8 * 4),
+                ld_shared_f32_offset(w_addr, half_warp_reduce_bytes + 8 * 4),
             )
         if cutlass.const_expr(two):
             bmax10 = fmax_f32(
                 ld_shared_f32_offset(w_addr, reduce_group_bytes),
-                ld_shared_f32_offset(w_addr, reduce_group_bytes + 4 * hpb * 4),
+                ld_shared_f32_offset(
+                    w_addr, reduce_group_bytes + half_warp_reduce_bytes
+                ),
             )
             bmax11 = fmax_f32(
                 ld_shared_f32_offset(w_addr, reduce_group_bytes + 8 * 4),
-                ld_shared_f32_offset(w_addr, reduce_group_bytes + 4 * hpb * 4 + 8 * 4),
+                ld_shared_f32_offset(
+                    w_addr, reduce_group_bytes + half_warp_reduce_bytes + 8 * 4
+                ),
             )
         bmax00 = fmax_f32(bmax00, cute.arch.shuffle_sync_bfly(bmax00, offset=2))
         if cutlass.const_expr(hi0):
@@ -3861,70 +3880,6 @@ def s6_xv_nope_mg_dsv4(
     return acc0, acc1
 
 
-@dsl_user_op
-def _pack_f32x2_to_bf16x2(lo: Float32, hi: Float32, *, loc=None, ip=None) -> Uint32:
-    """Convert two Float32 scalars to packed BF16x2 (``lo`` in low 16 bits, ``hi`` in high 16 bits)."""
-    return Uint32(
-        llvm.inline_asm(
-            T.i32(),
-            [
-                Float32(lo).ir_value(loc=loc, ip=ip),
-                Float32(hi).ir_value(loc=loc, ip=ip),
-            ],
-            "cvt.rn.bf16x2.f32 $0, $2, $1;",
-            "=r,f,f",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def _max_bf16x2(a: Uint32, b: Uint32, *, loc=None, ip=None) -> Uint32:
-    """Elementwise max of two packed BF16x2 values."""
-    return Uint32(
-        llvm.inline_asm(
-            T.i32(),
-            [Uint32(a).ir_value(loc=loc, ip=ip), Uint32(b).ir_value(loc=loc, ip=ip)],
-            "max.bf16x2 $0, $1, $2;",
-            "=r,r,r",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def _cvt_e4m3x4_to_f16x2_pair(x: Uint32, *, loc=None, ip=None):
-    """Unpack 4 E4M3 bytes in ``x`` into (lo_f16x2, hi_f16x2) without explicit shift."""
-    res = llvm.inline_asm(
-        llvm.StructType.get_literal([T.i32(), T.i32()]),
-        [Uint32(x).ir_value(loc=loc, ip=ip)],
-        """{
-        .reg .b16 lo, hi;
-        mov.b32 {lo, hi}, $2;
-        cvt.rn.f16x2.e4m3x2 $0, lo;
-        cvt.rn.f16x2.e4m3x2 $1, hi;
-        }""",
-        "=r,=r,r",
-        has_side_effects=False,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-    return (
-        Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
-        Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
-    )
-
-
 @cute.jit
 def _reduce_8warp_bf16x2_scaled(addr: Int32) -> Uint32:
     """Reduce 8 per-warp packed BF16x2 maxima (32 B), clamp to >= 1e-30, and divide by 2^15.
@@ -3935,81 +3890,10 @@ def _reduce_8warp_bf16x2_scaled(addr: Int32) -> Uint32:
     """
     w0, w1, w2, w3 = ld_shared_v4_u32(addr)
     w4, w5, w6, w7 = ld_shared_v4_u32(addr + Int32(16))
-    m0 = _max_bf16x2(_max_bf16x2(w0, w1), _max_bf16x2(w2, w3))
-    m1 = _max_bf16x2(_max_bf16x2(w4, w5), _max_bf16x2(w6, w7))
-    m = _max_bf16x2(_max_bf16x2(m0, m1), Uint32(0x0DA30DA3))
+    m0 = bfloat2_hmax2(bfloat2_hmax2(w0, w1), bfloat2_hmax2(w2, w3))
+    m1 = bfloat2_hmax2(bfloat2_hmax2(w4, w5), bfloat2_hmax2(w6, w7))
+    m = bfloat2_hmax2(bfloat2_hmax2(m0, m1), Uint32(0x0DA30DA3))
     return m - Uint32(0x07800780)
-
-
-@dsl_user_op
-def _cvt_f32x2_to_f16x2(a: Float32, b: Float32, *, loc=None, ip=None) -> Uint32:
-    """Convert two Float32 scalars into packed FP16x2 (``a`` in low 16 bits, ``b`` in high 16 bits)."""
-    return Uint32(
-        llvm.inline_asm(
-            T.i32(),
-            [Float32(a).ir_value(loc=loc, ip=ip), Float32(b).ir_value(loc=loc, ip=ip)],
-            "cvt.rn.f16x2.f32 $0, $2, $1;",
-            "=r,f,f",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def _mma_m16n8k16_f32_f16(
-    d0: Float32,
-    d1: Float32,
-    d2: Float32,
-    d3: Float32,
-    a0: Uint32,
-    a1: Uint32,
-    a2: Uint32,
-    a3: Uint32,
-    b0: Uint32,
-    b1: Uint32,
-    *,
-    loc=None,
-    ip=None,
-):
-    """Warp MMA helper for ``mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32``."""
-    res = llvm.inline_asm(
-        llvm.StructType.get_literal([T.f32(), T.f32(), T.f32(), T.f32()]),
-        [
-            Uint32(a0).ir_value(loc=loc, ip=ip),
-            Uint32(a1).ir_value(loc=loc, ip=ip),
-            Uint32(a2).ir_value(loc=loc, ip=ip),
-            Uint32(a3).ir_value(loc=loc, ip=ip),
-            Uint32(b0).ir_value(loc=loc, ip=ip),
-            Uint32(b1).ir_value(loc=loc, ip=ip),
-            Float32(d0).ir_value(loc=loc, ip=ip),
-            Float32(d1).ir_value(loc=loc, ip=ip),
-            Float32(d2).ir_value(loc=loc, ip=ip),
-            Float32(d3).ir_value(loc=loc, ip=ip),
-        ],
-        """
-        mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32
-        {$0, $1, $2, $3},
-        {$4, $5, $6, $7},
-        {$8, $9},
-        {$10, $11, $12, $13};
-        """,
-        "=f,=f,=f,=f,r,r,r,r,r,r,f,f,f,f",
-        has_side_effects=False,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-    return (
-        Float32(llvm.extractvalue(T.f32(), res, [0], loc=loc, ip=ip)),
-        Float32(llvm.extractvalue(T.f32(), res, [1], loc=loc, ip=ip)),
-        Float32(llvm.extractvalue(T.f32(), res, [2], loc=loc, ip=ip)),
-        Float32(llvm.extractvalue(T.f32(), res, [3], loc=loc, ip=ip)),
-    )
 
 
 @cute.jit
@@ -4468,10 +4352,11 @@ def _s4_reduce_bmax_alpha_glm_next_mg2(
     gid = lane >> Int32(2)
     tid4 = lane & Int32(3)
 
+    half_warp_reduce_bytes = (_MATH_WARPS // 2) * hpb * 4
     w_addr = reduce_addr + (tid4 * Int32(hpb) + gid) * Int32(4)
     bmax00 = fmax_f32(
         ld_shared_f32_offset(w_addr, 0),
-        ld_shared_f32_offset(w_addr, 4 * hpb * 4),
+        ld_shared_f32_offset(w_addr, half_warp_reduce_bytes),
     )
     bmax00 = fmax_f32(bmax00, cute.arch.shuffle_sync_bfly(bmax00, offset=2))
     bmax00 = fmax_f32(bmax00, cute.arch.shuffle_sync_bfly(bmax00, offset=1))
@@ -4487,7 +4372,7 @@ def _s4_reduce_bmax_alpha_glm_next_mg2(
     if cutlass.const_expr(hi0):
         bmax01 = fmax_f32(
             ld_shared_f32_offset(w_addr, 8 * 4),
-            ld_shared_f32_offset(w_addr, 4 * hpb * 4 + 8 * 4),
+            ld_shared_f32_offset(w_addr, half_warp_reduce_bytes + 8 * 4),
         )
         bmax01 = fmax_f32(bmax01, cute.arch.shuffle_sync_bfly(bmax01, offset=2))
         bmax01 = fmax_f32(bmax01, cute.arch.shuffle_sync_bfly(bmax01, offset=1))
@@ -4504,11 +4389,13 @@ def _s4_reduce_bmax_alpha_glm_next_mg2(
     if cutlass.const_expr(two):
         bmax10 = fmax_f32(
             ld_shared_f32_offset(w_addr, reduce_group_bytes),
-            ld_shared_f32_offset(w_addr, reduce_group_bytes + 4 * hpb * 4),
+            ld_shared_f32_offset(w_addr, reduce_group_bytes + half_warp_reduce_bytes),
         )
         bmax11 = fmax_f32(
             ld_shared_f32_offset(w_addr, reduce_group_bytes + 8 * 4),
-            ld_shared_f32_offset(w_addr, reduce_group_bytes + 4 * hpb * 4 + 8 * 4),
+            ld_shared_f32_offset(
+                w_addr, reduce_group_bytes + half_warp_reduce_bytes + 8 * 4
+            ),
         )
         bmax10 = fmax_f32(bmax10, cute.arch.shuffle_sync_bfly(bmax10, offset=2))
         bmax11 = fmax_f32(bmax11, cute.arch.shuffle_sync_bfly(bmax11, offset=2))
@@ -4707,8 +4594,8 @@ def _pv_one_vc_cross_glm_next_mg2(
     for k16 in cutlass.range_constexpr(4):
         a_off = a_row_off + Int32(k16 * 32)
         a00, a01, a02, a03 = ldmatrix_m8n8x4_b16(g0_base + a_off)
-        b0_lo, b0_hi = _cvt_e4m3x4_to_f16x2_pair(r0_cur)
-        b1_lo, b1_hi = _cvt_e4m3x4_to_f16x2_pair(r1_cur)
+        b0_lo, b0_hi = fp8x4_e4m3_to_half2x2(r0_cur)
+        b1_lo, b1_hi = fp8x4_e4m3_to_half2x2(r1_cur)
         if cutlass.const_expr(k16 + 1 < 4):
             r0_nxt, r1_nxt = ldmatrix_m16n16x1_trans_b8(
                 v_warp_base + Int32((k16 + 1) * 16 * kv_smem_stride)
@@ -4722,7 +4609,7 @@ def _pv_one_vc_cross_glm_next_mg2(
                 cute.arch.fence_view_async_shared()
                 cute.arch.mbarrier_arrive(empty_mbar_ptr)
             r0_nxt, r1_nxt = r0_cur, r1_cur
-        xv0_0_0, xv0_0_1, xv0_0_2, xv0_0_3 = _mma_m16n8k16_f32_f16(
+        xv0_0_0, xv0_0_1, xv0_0_2, xv0_0_3 = f16_mma_m16n8k16_f32(
             xv0_0_0,
             xv0_0_1,
             xv0_0_2,
@@ -4734,7 +4621,7 @@ def _pv_one_vc_cross_glm_next_mg2(
             b0_lo,
             b0_hi,
         )
-        xv0_1_0, xv0_1_1, xv0_1_2, xv0_1_3 = _mma_m16n8k16_f32_f16(
+        xv0_1_0, xv0_1_1, xv0_1_2, xv0_1_3 = f16_mma_m16n8k16_f32(
             xv0_1_0,
             xv0_1_1,
             xv0_1_2,
@@ -4748,7 +4635,7 @@ def _pv_one_vc_cross_glm_next_mg2(
         )
         if cutlass.const_expr(two):
             a10, a11, a12, a13 = ldmatrix_m8n8x4_b16(g1_base + a_off)
-            xv1_0_0, xv1_0_1, xv1_0_2, xv1_0_3 = _mma_m16n8k16_f32_f16(
+            xv1_0_0, xv1_0_1, xv1_0_2, xv1_0_3 = f16_mma_m16n8k16_f32(
                 xv1_0_0,
                 xv1_0_1,
                 xv1_0_2,
@@ -4760,7 +4647,7 @@ def _pv_one_vc_cross_glm_next_mg2(
                 b0_lo,
                 b0_hi,
             )
-            xv1_1_0, xv1_1_1, xv1_1_2, xv1_1_3 = _mma_m16n8k16_f32_f16(
+            xv1_1_0, xv1_1_1, xv1_1_2, xv1_1_3 = f16_mma_m16n8k16_f32(
                 xv1_1_0,
                 xv1_1_1,
                 xv1_1_2,
@@ -5143,9 +5030,9 @@ def _run_glm_next_fp8_pipelined(
                 pv01_0.append(Float32(0.0))
                 pv01_1.append(Float32(0.0))
                 m01 = Float32(0.0)
-            p0_pk = _pack_f32x2_to_bf16x2(m00, m01)
-            p0_pk = _max_bf16x2(p0_pk, cute.arch.shuffle_sync_bfly(p0_pk, offset=2))
-            p0_pk = _max_bf16x2(p0_pk, cute.arch.shuffle_sync_bfly(p0_pk, offset=1))
+            p0_pk = pack_f32x2_to_bfloat2(m00, m01)
+            p0_pk = bfloat2_hmax2(p0_pk, cute.arch.shuffle_sync_bfly(p0_pk, offset=2))
+            p0_pk = bfloat2_hmax2(p0_pk, cute.arch.shuffle_sync_bfly(p0_pk, offset=1))
             slot_off = (Int32(vc * 8) + (gid ^ Int32(vc))) * Int32(
                 32
             ) + warp_id * Int32(4)
@@ -5162,9 +5049,13 @@ def _run_glm_next_fp8_pipelined(
                 pv11_1.append(d1)
                 m10 = fmax_f32(fabs_f32(c0), fabs_f32(c1))
                 m11 = fmax_f32(fabs_f32(d0), fabs_f32(d1))
-                p1_pk = _pack_f32x2_to_bf16x2(m10, m11)
-                p1_pk = _max_bf16x2(p1_pk, cute.arch.shuffle_sync_bfly(p1_pk, offset=2))
-                p1_pk = _max_bf16x2(p1_pk, cute.arch.shuffle_sync_bfly(p1_pk, offset=1))
+                p1_pk = pack_f32x2_to_bfloat2(m10, m11)
+                p1_pk = bfloat2_hmax2(
+                    p1_pk, cute.arch.shuffle_sync_bfly(p1_pk, offset=2)
+                )
+                p1_pk = bfloat2_hmax2(
+                    p1_pk, cute.arch.shuffle_sync_bfly(p1_pk, offset=1)
+                )
                 if tid4 == Int32(0):
                     st_shared_u32(w_head_sc_base + Int32(sc_g1_bytes) + slot_off, p1_pk)
             else:
@@ -5193,11 +5084,11 @@ def _run_glm_next_fp8_pipelined(
             sc0_pk = cute.arch.shuffle_sync(my_sc0_pk, src_lane)
             sc0_pk_list.append(sc0_pk)
             i00 = cute.arch.shuffle_sync(my_i00, src_lane)
-            w00 = _cvt_f32x2_to_f16x2(pv00_0[vc] * i00, pv00_1[vc] * i00)
+            w00 = pack_f32x2_to_half2(pv00_0[vc] * i00, pv00_1[vc] * i00)
             w01 = Uint32(0)
             if cutlass.const_expr(hi0):
                 i01 = cute.arch.shuffle_sync(my_i01, src_lane)
-                w01 = _cvt_f32x2_to_f16x2(pv01_0[vc] * i01, pv01_1[vc] * i01)
+                w01 = pack_f32x2_to_half2(pv01_0[vc] * i01, pv01_1[vc] * i01)
             sc1_pk = Uint32(0)
             w10 = Uint32(0)
             w11 = Uint32(0)
@@ -5205,8 +5096,8 @@ def _run_glm_next_fp8_pipelined(
                 sc1_pk = cute.arch.shuffle_sync(my_sc1_pk, src_lane)
                 i10 = cute.arch.shuffle_sync(my_i10, src_lane)
                 i11 = cute.arch.shuffle_sync(my_i11, src_lane)
-                w10 = _cvt_f32x2_to_f16x2(pv10_0[vc] * i10, pv10_1[vc] * i10)
-                w11 = _cvt_f32x2_to_f16x2(pv11_0[vc] * i11, pv11_1[vc] * i11)
+                w10 = pack_f32x2_to_half2(pv10_0[vc] * i10, pv10_1[vc] * i10)
+                w11 = pack_f32x2_to_half2(pv11_0[vc] * i11, pv11_1[vc] * i11)
             sc1_pk_list.append(sc1_pk)
             if cutlass.const_expr(all_4_w_slots or vc < 2):
                 _store_w16_slot_glm_next_mg2(
@@ -5856,6 +5747,12 @@ class UnifiedPrefillMGKernel:
         # main cache) then ceil(extra_section_len/64) extra chunks (gathered from
         # the extra cache, page_block_size=pbs_extra).
         self.has_extra = bool(has_extra)
+        if (
+            traits.model_type == ModelType.GLM_NEXT
+            and traits.compute_mode == ComputeMode.FP8
+            and self.has_extra
+        ):
+            raise ValueError("GLM_NEXT FP8 prefill does not support has_extra=True")
         self.pbs_extra = int(pbs_extra)
         self.num_main_tiles = int(num_main_tiles)
         self.extra_topk = int(extra_topk)
@@ -6134,7 +6031,9 @@ class UnifiedPrefillMGKernel:
             and t.scale_format == ScaleFormat.ARBITRARY_FP32
             and t.num_scales == 4
             and t.n_v_chunks == 4
+            and t.nt_per_warp_xv == 2
             and not self.pack_hilo_rows
+            and not has_extra
             and L.w_fp8_bufs >= 4
         )
         fast_glm_arb = cutlass.const_expr(
@@ -6333,8 +6232,7 @@ class UnifiedPrefillMGKernel:
         )
         warp_first_cand = warp_id * Int32(8)
         use_240_24_reg_budget = cutlass.const_expr(
-            self.use_h32_240_24_reg_budget
-            or (is_glm_next_fp8 and t.nt_per_warp_xv == 2 and not has_extra)
+            self.use_h32_240_24_reg_budget or is_glm_next_fp8
         )
 
         if is_io:
@@ -6635,15 +6533,14 @@ class UnifiedPrefillMGKernel:
                                 dsv41_fp8=False,
                             )
                         if active_main_tiles > Int32(2):
+                            empty_bar = mbar_base + Int32(8)
                             for lc_io_swa_rem in cutlass.range(
                                 active_main_tiles - Int32(2), unroll=1
                             ):
                                 done_swa = Int32(lc_io_swa_rem)
                                 b_swa = done_swa & Int32(1)
                                 p_swa = (done_swa >> Int32(1)) & Int32(1)
-                                cute.arch.mbarrier_wait(
-                                    mbar_base + Int32(8) + b_swa, phase=p_swa
-                                )
+                                cute.arch.mbarrier_wait(empty_bar + b_swa, phase=p_swa)
                                 next_swa = done_swa + Int32(2)
                                 g_start = next_swa * Int32(_CAND_WINDOW)
                                 g_end = g_start + Int32(_CAND_WINDOW)
@@ -6788,13 +6685,14 @@ class UnifiedPrefillMGKernel:
                                 dsv41_fp8=False,
                             )
                         if num_extra_tiles > Int32(3):
+                            empty_bar = mbar_base + Int32(5)
                             io_slot = Int32(0)
                             io_phase = Int32(0)
                             for lc_io_idx_rem in cutlass.range(
                                 num_extra_tiles - Int32(3), unroll=1
                             ):
                                 cute.arch.mbarrier_wait(
-                                    mbar_base + Int32(5) + io_slot, phase=io_phase
+                                    empty_bar + io_slot, phase=io_phase
                                 )
                                 next_cis = Int32(lc_io_idx_rem) + Int32(3)
                                 phys_s = io_slot + idx_phys_offset
@@ -7552,9 +7450,7 @@ class UnifiedPrefillMGKernel:
                                 acc1_frag[at * 4 + 1] = acc1_ep[at][1]
                                 acc1_frag[at * 4 + 2] = acc1_ep[at][2]
                                 acc1_frag[at * 4 + 3] = acc1_ep[at][3]
-            elif cutlass.const_expr(
-                is_glm_next_fp8 and t.nt_per_warp_xv == 2 and not has_extra
-            ):
+            elif cutlass.const_expr(is_glm_next_fp8):
                 if loop_tiles > Int32(0):
                     q_sc_g0_addr = shared_ptr_to_u32(q_sc_g0.iterator)
                     q_sc_g1_addr = shared_ptr_to_u32(q_sc_g1.iterator)
@@ -8499,9 +8395,7 @@ class UnifiedPrefillMGKernel:
                     self.output_stride_dim == 1 and self.output_stride_head == t.d_v
                 ),
                 streaming_output=True,
-                contiguous_warp_dims=cutlass.const_expr(
-                    is_glm_next_fp8 and t.nt_per_warp_xv == 2
-                ),
+                contiguous_warp_dims=cutlass.const_expr(is_glm_next_fp8),
             )
 
             # Group-1 epilogue: const_expr-elided for n_hg==1 (single-group MG ->
@@ -8567,9 +8461,7 @@ class UnifiedPrefillMGKernel:
                         self.output_stride_dim == 1 and self.output_stride_head == t.d_v
                     ),
                     streaming_output=True,
-                    contiguous_warp_dims=cutlass.const_expr(
-                        is_glm_next_fp8 and t.nt_per_warp_xv == 2
-                    ),
+                    contiguous_warp_dims=cutlass.const_expr(is_glm_next_fp8),
                 )
 
 
@@ -8783,8 +8675,7 @@ def _sparse_mla_prefill_mg_flat_launch(
         # identity fold is forced ON -- no per-scalar variants get compiled.
         # v6: DSV4.1 BF16 s6_xv ks-outer loop interchange (8x fewer ldmatrix,
         # direct acc accumulation) and 3-buffer hybrid KV SMEM pipeline.
-        # v7: fence async.shared before consumer release and mbarrier_init_fence;
-        # GLM_NEXT FP8 path uses contiguous warp output dims (16 dims/warp
+        # v7: GLM_NEXT FP8 path uses contiguous warp output dims (16 dims/warp
         # via ldmatrix.m16n16.x1.trans.b8), lock-free BF16x2 absmax staging in
         # w_head_sc, deferred quad row-sum reduction, and S0 sm_scale_log2 folding.
         # v8: DSV4.1 BF16 path uses 3-stage indexed NVFP4 KV staging with
@@ -8800,7 +8691,9 @@ def _sparse_mla_prefill_mg_flat_launch(
         # math/IO register budgets).
         # v9: fence generic-proxy SMEM reads against async cp.async.bulk
         # overwrites via fence_view_async_shared before every consumer release.
-        9,
+        # v10: emit mbarrier_init_fence after mbarrier_init and reuse shared
+        # _lib/intrinsics packed/MMA helpers (satfinite BF16x2 scale packing).
+        10,
         key_field(
             "latent_scale_identity",
             int(float(latent_scale) == 1.0 or bool(latent_scale_per_token)),

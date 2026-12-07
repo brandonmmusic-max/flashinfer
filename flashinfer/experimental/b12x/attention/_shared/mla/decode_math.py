@@ -3814,7 +3814,9 @@ def s7_epilogue(
             else:
                 inv_g1 = Float32(1.0) / global_sum[1]
 
-    # NoPE dims: d0 = vc*V_CHUNK + (nt*N_WARPS + warp_id)*8 + tid*2 (per N-tile).
+    # NoPE dims: contiguous_warp_dims packs each warp's N-tiles adjacently
+    # ((warp_id*nt_per_warp_xv + nt)*8 + tid*2); otherwise striped by N-tile
+    # ((nt*N_WARPS + warp_id)*8 + tid*2).
     # Cast to the output element type (bf16 for the split.py mid_out partials AND
     # the prefill final output; the merge consumes bf16 -- fp32 also works for the
     # standalone probe). Output-write geometry is mode-invariant.

@@ -268,14 +268,16 @@ def make_smem_layout_mg(
     reduce_bytes = mg_n_hg * reduce_group_bytes
     off = reduce_off + reduce_bytes
 
-    w_head_sc_off = off
-    w_head_sc_stride = hpb
-    if (
+    is_glm_next_fp8 = (
         not bf16_qk
         and traits.model_type == ModelType.GLM_NEXT
         and traits.scale_format == ScaleFormat.ARBITRARY_FP32
         and traits.nt_per_warp_xv == 2
-    ):
+    )
+
+    w_head_sc_off = off
+    w_head_sc_stride = hpb
+    if is_glm_next_fp8:
         # Lock-free per-warp packed BF16x2 absmax scratch: [g, vc, gid ^ vc, warp_id] u32
         # where gid indexes hpb // 2 = 8 head pairs (packing heads (gid, gid + 8) into one
         # u32), giving n_v_chunks * (hpb // 2) * _MATH_WARPS * 4 = n_v_chunks * hpb * _MATH_WARPS * 2 B
@@ -290,12 +292,7 @@ def make_smem_layout_mg(
     w_fp8_stride = bi + _W_FP8_PAD
     w_fp8_group_bytes = hpb * w_fp8_stride
     w_fp8_parity_bytes = mg_n_hg * w_fp8_group_bytes
-    if (
-        not bf16_qk
-        and traits.model_type == ModelType.GLM_NEXT
-        and traits.scale_format == ScaleFormat.ARBITRARY_FP32
-        and mg_n_hg == 1
-    ):
+    if is_glm_next_fp8 and mg_n_hg == 1:
         # Single-head-group GLM_NEXT stages all four FP16 V-chunks simultaneously
         # (4 * 2,304 B = 9,216 B <= 10,240 B) to eliminate inter-pair barriers.
         w_fp8_bufs = 8

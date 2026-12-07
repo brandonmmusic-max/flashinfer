@@ -1428,7 +1428,7 @@ def test_v41_bf16_mg2_3buf_smem_and_schedule_invariants() -> None:
     assert l2.kv_fp8_buf_bytes == 64 * 304
     # SWA occupies slots 0..1 while slot 2 prefetches indexed tile 0 concurrently.
     assert l2.kv_fp8_buf_bytes * (l2.kv_bufs - 1) >= 64 * 544
-    assert l2.mbar_bytes >= l2.kv_bufs * 8
+    assert l2.mbar_bytes == 80
     assert l2.mbar_bytes % 16 == 0
     assert l2.total_bytes < SM120_SMEM_CARVEOUT_BYTES
     assert get_prefill_mg_shared_storage_cls(traits, mg_n_hg=2).size_in_bytes() == (

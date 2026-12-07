@@ -1006,29 +1006,124 @@ def _is_valid_tma_const_expr_guard(
     return False
 
 
+def _eval_strict_const_expr_bool(
+    expr: ast.AST, const_bools: dict[str, bool]
+) -> bool | None:
+    """Strictly evaluate a boolean AST expression over statically known bool bindings."""
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, bool):
+        return expr.value
+    if isinstance(expr, ast.Name):
+        return const_bools.get(expr.id)
+    if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
+        inner = _eval_strict_const_expr_bool(expr.operand, const_bools)
+        return None if inner is None else (not inner)
+    if isinstance(expr, ast.BoolOp):
+        vals = [_eval_strict_const_expr_bool(v, const_bools) for v in expr.values]
+        if isinstance(expr.op, ast.And):
+            if any(v is False for v in vals):
+                return False
+            return True if all(v is True for v in vals) else None
+        if isinstance(expr.op, ast.Or):
+            if any(v is True for v in vals):
+                return True
+            return False if all(v is False for v in vals) else None
+    return None
+
+
+def _bind_helper_const_bools(
+    callee_fn: ast.FunctionDef, call: ast.Call
+) -> dict[str, bool]:
+    """Bind literal bool parameter defaults and call-site arguments for a helper call."""
+    const_bools: dict[str, bool] = {}
+    pos_args = callee_fn.args.args
+    pos_defaults = callee_fn.args.defaults
+    default_offset = len(pos_args) - len(pos_defaults)
+    for idx, default in enumerate(pos_defaults):
+        if isinstance(default, ast.Constant) and isinstance(default.value, bool):
+            const_bools[pos_args[default_offset + idx].arg] = default.value
+    for arg, default in zip(callee_fn.args.kwonlyargs, callee_fn.args.kw_defaults):
+        if isinstance(default, ast.Constant) and isinstance(default.value, bool):
+            const_bools[arg.arg] = default.value
+    for idx, arg_val in enumerate(call.args):
+        if idx < len(pos_args):
+            name = pos_args[idx].arg
+            if isinstance(arg_val, ast.Constant) and isinstance(arg_val.value, bool):
+                const_bools[name] = arg_val.value
+            else:
+                const_bools.pop(name, None)
+    for kw in call.keywords:
+        if kw.arg is None:
+            continue
+        if isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, bool):
+            const_bools[kw.arg] = kw.value.value
+        else:
+            const_bools.pop(kw.arg, None)
+    return const_bools
+
+
+def _is_range_constexpr_for(stmt: ast.stmt) -> str | None:
+    if (
+        isinstance(stmt, ast.For)
+        and isinstance(stmt.target, ast.Name)
+        and isinstance(stmt.iter, ast.Call)
+        and _dotted_name(stmt.iter.func) in {"range_constexpr", "cutlass.range_constexpr"}
+    ):
+        return stmt.target.id
+    return None
+
+
 def _stmt_is_unconditional_or_const_expr_fence(
-    stmt: ast.stmt, *, allowed_guard_symbols: set[str] | None = None
+    stmt: ast.stmt,
+    *,
+    allowed_guard_symbols: set[str] | None = None,
+    const_bools: dict[str, bool] | None = None,
 ) -> bool:
     if _is_direct_call_stmt(stmt, _is_async_shared_cta_fence_call):
         return True
-    if isinstance(stmt, ast.If) and _is_valid_tma_const_expr_guard(
-        stmt.test, allowed_guard_symbols
-    ):
-        return any(
-            _is_direct_call_stmt(b, _is_async_shared_cta_fence_call) for b in stmt.body
-        )
+    if isinstance(stmt, ast.If):
+        if const_bools is not None:
+            if (
+                isinstance(stmt.test, ast.Call)
+                and _dotted_name(stmt.test.func) in {"const_expr", "cutlass.const_expr"}
+                and stmt.test.args
+                and _eval_strict_const_expr_bool(stmt.test.args[0], const_bools) is True
+            ):
+                return any(
+                    _is_direct_call_stmt(b, _is_async_shared_cta_fence_call)
+                    for b in stmt.body
+                )
+            return False
+        if _is_valid_tma_const_expr_guard(stmt.test, allowed_guard_symbols):
+            return any(
+                _is_direct_call_stmt(b, _is_async_shared_cta_fence_call) for b in stmt.body
+            )
     return False
 
 
-def _is_consumer_release_barrier_stmt(stmt: ast.stmt) -> bool:
+def _is_consumer_release_barrier_stmt(
+    stmt: ast.stmt, *, const_bools: dict[str, bool] | None = None
+) -> bool:
     if _is_direct_call_stmt(stmt, _is_cta_barrier_call):
         return True
     if _is_direct_call_stmt(stmt, _is_sync_warp_call):
         return True
+    if _is_direct_call_stmt(stmt, _is_plain_mbarrier_arrive_call):
+        return True
     if isinstance(stmt, ast.If) and isinstance(stmt.test, ast.Call):
         callee = _dotted_name(stmt.test.func)
         if callee in {"const_expr", "cutlass.const_expr"}:
-            return any(_is_direct_call_stmt(b, _is_cta_barrier_call) for b in stmt.body)
+            if const_bools is not None:
+                if (
+                    not stmt.test.args
+                    or _eval_strict_const_expr_bool(stmt.test.args[0], const_bools)
+                    is not True
+                ):
+                    return False
+            return any(
+                _is_direct_call_stmt(b, _is_cta_barrier_call)
+                or _is_direct_call_stmt(b, _is_plain_mbarrier_arrive_call)
+                for b in stmt.body
+            )
     return False
 
 
@@ -1037,9 +1132,10 @@ def _stmt_has_fenced_consumer_release(
     following: list[ast.stmt],
     *,
     allowed_guard_symbols: set[str] | None,
+    const_bools: dict[str, bool] | None = None,
 ) -> bool:
     if not _stmt_is_unconditional_or_const_expr_fence(
-        stmt, allowed_guard_symbols=allowed_guard_symbols
+        stmt, allowed_guard_symbols=allowed_guard_symbols, const_bools=const_bools
     ):
         return False
     # A fence immediately followed by a release barrier or a compile-time-guarded
@@ -1050,14 +1146,18 @@ def _stmt_has_fenced_consumer_release(
         for idx, b in enumerate(stmt.body):
             if _is_direct_call_stmt(b, _is_async_shared_cta_fence_call):
                 for inner_nxt in stmt.body[idx + 1 :]:
-                    if _is_consumer_release_barrier_stmt(inner_nxt):
+                    if _is_consumer_release_barrier_stmt(
+                        inner_nxt, const_bools=const_bools
+                    ):
                         return True
                     if _has_call_or_control_flow(inner_nxt):
                         break
     for nxt in following:
-        if _is_consumer_release_barrier_stmt(nxt):
+        if _is_consumer_release_barrier_stmt(nxt, const_bools=const_bools):
             return True
         if isinstance(nxt, ast.If):
+            if const_bools is not None:
+                break
             if _stmt_contains(nxt, _is_cta_barrier_call) or _stmt_contains(
                 nxt,
                 lambda n: isinstance(n, ast.Call)
@@ -1075,28 +1175,102 @@ def _stmt_has_fenced_consumer_release(
     return False
 
 
+def _stmt_direct_helper_call(stmt: ast.stmt) -> ast.Call | None:
+    if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+        return stmt.value
+    if isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Call):
+        return stmt.value
+    return None
+
+
 def _loop_has_fenced_consumer_release(
-    stmts: list[ast.stmt], *, allowed_guard_symbols: set[str] | None = None
+    stmts: list[ast.stmt],
+    *,
+    allowed_guard_symbols: set[str] | None = None,
+    module_funcs: dict[str, ast.FunctionDef] | None = None,
+    const_bools: dict[str, bool] | None = None,
+    constexpr_loop_vars: set[str] | None = None,
 ) -> bool:
     """Return True if a consumer-side async.shared CTA fence precedes a release barrier."""
+    loop_vars = constexpr_loop_vars or set()
     for idx, stmt in enumerate(stmts):
         if _stmt_has_fenced_consumer_release(
-            stmt, stmts[idx + 1 :], allowed_guard_symbols=allowed_guard_symbols
+            stmt,
+            stmts[idx + 1 :],
+            allowed_guard_symbols=allowed_guard_symbols,
+            const_bools=const_bools,
         ):
             return True
-        # Do not credit a fence placed inside a producer-only warp guard after wait.
-        if isinstance(stmt, ast.If) and _is_warp_guard(stmt.test):
+        if module_funcs is not None:
+            call = _stmt_direct_helper_call(stmt)
+            if call is not None and isinstance(call.func, ast.Name):
+                callee_fn = module_funcs.get(call.func.id)
+                if callee_fn is not None:
+                    bound_bools = _bind_helper_const_bools(callee_fn, call)
+                    if _loop_has_fenced_consumer_release(
+                        callee_fn.body,
+                        allowed_guard_symbols=None,
+                        module_funcs=None,
+                        const_bools=bound_bools,
+                        constexpr_loop_vars=set(),
+                    ):
+                        return True
+        # Do not credit a fence placed inside a producer-only warp, single-thread/lane,
+        # or elect_one guard after wait.
+        if isinstance(stmt, ast.If) and (
+            _is_warp_guard(stmt.test) or _is_thread_or_lane_guard(stmt.test)
+        ):
             continue
+        if _is_elect_one_with(stmt):
+            continue
+        if const_bools is not None and isinstance(stmt, ast.If):
+            if (
+                isinstance(stmt.test, ast.Call)
+                and _dotted_name(stmt.test.func) in {"const_expr", "cutlass.const_expr"}
+                and stmt.test.args
+            ):
+                cond = stmt.test.args[0]
+                eval_val = _eval_strict_const_expr_bool(cond, const_bools)
+                if eval_val is True:
+                    branches = (stmt.body,)
+                elif eval_val is False:
+                    branches = (stmt.orelse,)
+                elif _expr_symbols(cond) & loop_vars:
+                    branches = (stmt.body, stmt.orelse)
+                else:
+                    branches = ()
+                for branch in branches:
+                    if branch and _loop_has_fenced_consumer_release(
+                        branch,
+                        allowed_guard_symbols=allowed_guard_symbols,
+                        module_funcs=module_funcs,
+                        const_bools=const_bools,
+                        constexpr_loop_vars=loop_vars,
+                    ):
+                        return True
+            continue
+        next_loop_vars = loop_vars
+        loop_var = _is_range_constexpr_for(stmt)
+        if loop_var is not None:
+            next_loop_vars = loop_vars | {loop_var}
         for attr in ("body", "orelse", "finalbody"):
             child = getattr(stmt, attr, None)
             if isinstance(child, list) and _loop_has_fenced_consumer_release(
-                child, allowed_guard_symbols=allowed_guard_symbols
+                child,
+                allowed_guard_symbols=allowed_guard_symbols,
+                module_funcs=module_funcs,
+                const_bools=const_bools,
+                constexpr_loop_vars=next_loop_vars,
             ):
                 return True
         if isinstance(stmt, ast.Try):
             for handler in stmt.handlers:
                 if _loop_has_fenced_consumer_release(
-                    handler.body, allowed_guard_symbols=allowed_guard_symbols
+                    handler.body,
+                    allowed_guard_symbols=allowed_guard_symbols,
+                    module_funcs=module_funcs,
+                    const_bools=const_bools,
+                    constexpr_loop_vars=next_loop_vars,
                 ):
                     return True
     return False
@@ -1288,6 +1462,9 @@ def scan_source_for_hand_rolled_tma_loops(
 
     checked_loops = 0
     violations: list[str] = []
+    module_funcs = {
+        node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)
+    }
 
     def _has_direct_full_wait(stmts: list[ast.stmt]) -> bool:
         for stmt in stmts:
@@ -1321,7 +1498,9 @@ def scan_source_for_hand_rolled_tma_loops(
         )
         violations.extend(refill_errs)
         if _loop_has_fenced_consumer_release(
-            stmts, allowed_guard_symbols=allowed_guard_symbols
+            stmts,
+            allowed_guard_symbols=allowed_guard_symbols,
+            module_funcs=module_funcs,
         ):
             return
         # Allow producer-side DMA staging loops that emit
@@ -1656,6 +1835,21 @@ def test_generalized_tma_scanners_catch_regressions() -> None:
     cnt, errs = scan_source_for_hand_rolled_tma_loops(good_loop)
     assert cnt == 1 and not errs
 
+    good_helper_loop = (
+        "def _release_helper(empty_mbar_ptr, *, arrive_empty=False):\n"
+        "    if cutlass.const_expr(arrive_empty):\n"
+        "        cute.arch.fence_view_async_shared()\n"
+        "        cute.arch.mbarrier_arrive(empty_mbar_ptr)\n"
+        "\n"
+        "def k():\n"
+        "    for i in range(n):\n"
+        "        cp_async_bulk_g2s_mbar(dst, src, sz, mbar)\n"
+        "        _release_helper(empty_mbar_ptr, arrive_empty=True)\n"
+        "        cute.arch.mbarrier_wait(mbar, phase=0)\n"
+    )
+    cnt, errs = scan_source_for_hand_rolled_tma_loops(good_helper_loop)
+    assert cnt == 1 and not errs
+
     bad_loops = [
         # Cross-proxy sync_threads without async.shared fence.
         (
@@ -1732,6 +1926,98 @@ def test_generalized_tma_scanners_catch_regressions() -> None:
             "        if cutlass.const_expr(not self.use_tma_b):\n"
             "            cute.arch.fence_view_async_shared()\n"
             "        cute.arch.sync_threads()\n"
+        ),
+        # Helper called with arrive_empty=False must not satisfy TMA consumer fencing.
+        (
+            "def _release_helper(empty_mbar_ptr, *, arrive_empty=False):\n"
+            "    if cutlass.const_expr(arrive_empty):\n"
+            "        cute.arch.fence_view_async_shared()\n"
+            "        cute.arch.mbarrier_arrive(empty_mbar_ptr)\n"
+            "\n"
+            "def k():\n"
+            "    for i in range(n):\n"
+            "        cp_async_bulk_g2s_mbar(dst, src, sz, mbar)\n"
+            "        _release_helper(empty_mbar_ptr, arrive_empty=False)\n"
+            "        cute.arch.mbarrier_wait(mbar, phase=0)\n"
+        ),
+        # Helper omitting async.shared fence before mbarrier_arrive must fail.
+        (
+            "def _release_helper(empty_mbar_ptr, *, arrive_empty=False):\n"
+            "    if cutlass.const_expr(arrive_empty):\n"
+            "        cute.arch.mbarrier_arrive(empty_mbar_ptr)\n"
+            "\n"
+            "def k():\n"
+            "    for i in range(n):\n"
+            "        cp_async_bulk_g2s_mbar(dst, src, sz, mbar)\n"
+            "        _release_helper(empty_mbar_ptr, arrive_empty=True)\n"
+            "        cute.arch.mbarrier_wait(mbar, phase=0)\n"
+        ),
+        # Single-lane fenced mbarrier_arrive must not satisfy convergent consumer fencing.
+        (
+            "def k():\n"
+            "    for i in range(n):\n"
+            "        cp_async_bulk_g2s_mbar(dst, src, sz, mbar)\n"
+            "        cute.arch.mbarrier_wait(mbar, phase=0)\n"
+            "        if lane == 0:\n"
+            "            cute.arch.fence_view_async_shared()\n"
+            "            cute.arch.mbarrier_arrive(mbar_base + Int32(5))\n"
+        ),
+        # Dead else branch in helper when const_expr condition is True must fail.
+        (
+            "def _release_helper(empty_mbar_ptr, *, prefetch=False, arrive_empty=False):\n"
+            "    for k16 in cutlass.range_constexpr(4):\n"
+            "        if cutlass.const_expr(k16 + 1 < 4):\n"
+            "            pass\n"
+            "        elif cutlass.const_expr(prefetch):\n"
+            "            pass\n"
+            "        elif cutlass.const_expr(arrive_empty):\n"
+            "            cute.arch.fence_view_async_shared()\n"
+            "            cute.arch.mbarrier_arrive(empty_mbar_ptr)\n"
+            "\n"
+            "def k():\n"
+            "    for i in range(n):\n"
+            "        cp_async_bulk_g2s_mbar(dst, src, sz, mbar)\n"
+            "        _release_helper(empty_mbar_ptr, prefetch=True, arrive_empty=True)\n"
+            "        cute.arch.mbarrier_wait(mbar, phase=0)\n"
+        ),
+        # Negated helper kwarg must not satisfy consumer fencing.
+        (
+            "def _release_helper(empty_mbar_ptr, *, arrive_empty=False):\n"
+            "    if cutlass.const_expr(not arrive_empty):\n"
+            "        cute.arch.fence_view_async_shared()\n"
+            "        cute.arch.mbarrier_arrive(empty_mbar_ptr)\n"
+            "\n"
+            "def k():\n"
+            "    for i in range(n):\n"
+            "        cp_async_bulk_g2s_mbar(dst, src, sz, mbar)\n"
+            "        _release_helper(empty_mbar_ptr, arrive_empty=True)\n"
+            "        cute.arch.mbarrier_wait(mbar, phase=0)\n"
+        ),
+        # Compound and with false kwarg must not satisfy consumer fencing.
+        (
+            "def _release_helper(empty_mbar_ptr, *, arrive_empty=False, other=False):\n"
+            "    if cutlass.const_expr(arrive_empty and other):\n"
+            "        cute.arch.fence_view_async_shared()\n"
+            "        cute.arch.mbarrier_arrive(empty_mbar_ptr)\n"
+            "\n"
+            "def k():\n"
+            "    for i in range(n):\n"
+            "        cp_async_bulk_g2s_mbar(dst, src, sz, mbar)\n"
+            "        _release_helper(empty_mbar_ptr, arrive_empty=True, other=False)\n"
+            "        cute.arch.mbarrier_wait(mbar, phase=0)\n"
+        ),
+        # False use_tma kwarg in helper must not pass via tma substring heuristic.
+        (
+            "def _release_helper(empty_mbar_ptr, *, use_tma=False):\n"
+            "    if cutlass.const_expr(use_tma):\n"
+            "        cute.arch.fence_view_async_shared()\n"
+            "        cute.arch.mbarrier_arrive(empty_mbar_ptr)\n"
+            "\n"
+            "def k():\n"
+            "    for i in range(n):\n"
+            "        cp_async_bulk_g2s_mbar(dst, src, sz, mbar)\n"
+            "        _release_helper(empty_mbar_ptr, use_tma=False)\n"
+            "        cute.arch.mbarrier_wait(mbar, phase=0)\n"
         ),
     ]
     for sample in bad_loops:
