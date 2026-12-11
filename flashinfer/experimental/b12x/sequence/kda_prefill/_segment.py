@@ -497,15 +497,23 @@ def segment_plan(
         if layout.max_windows > 1:
             with torch.cuda.device(dev):
                 needed = 2 * int(layout.max_windows) + 1
+                needed_out = int(layout.max_windows)
                 current = torch.cuda.current_stream(dev)
                 events = []
                 for _ in range(needed):
                     event = torch.cuda.Event()
                     event.record(current)
                     events.append(event)
+                out_events = []
+                for _ in range(needed_out):
+                    event = torch.cuda.Event()
+                    event.record(current)
+                    out_events.append(event)
                 resources = _SideResources(
                     stream=torch.cuda.Stream(device=dev),
                     events=events,
+                    out_stream=torch.cuda.Stream(device=dev),
+                    out_events=out_events,
                 )
         else:
             resources = None
