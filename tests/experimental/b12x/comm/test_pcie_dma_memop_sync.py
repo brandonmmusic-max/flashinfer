@@ -308,7 +308,9 @@ def test_dma_memop_wait_reset_100_graph_replays_varying_payload() -> None:
             kernels.dma_copy(scratch_b.data_ptr(), src_b.data_ptr(), src_b.nbytes)
             kernels.dma_copy(flag_b.data_ptr(), const_one.data_ptr(), 4)
         kernels.dma_memop_wait_reset((flag_a.data_ptr(), flag_b.data_ptr()))
-        kernels.dma_add(out.data_ptr(), local.data_ptr(), scratch_a.data_ptr(), elems, 0)
+        kernels.dma_add(
+            out.data_ptr(), local.data_ptr(), scratch_a.data_ptr(), elems, 0
+        )
         kernels.dma_add(out.data_ptr(), out.data_ptr(), scratch_b.data_ptr(), elems, 0)
         cur.wait_stream(copy_stream)
         kernels.dma_memop_barrier_sys()

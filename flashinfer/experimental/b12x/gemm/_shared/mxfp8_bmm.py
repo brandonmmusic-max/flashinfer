@@ -517,9 +517,7 @@ def _ldmatrix_m16n16x2_trans_b8(
 
 
 @dsl_user_op
-def _cvt_ue8m0_byte_to_bf16x2_sm120(
-    byte: Uint32, *, loc=None, ip=None
-) -> Uint32:
+def _cvt_ue8m0_byte_to_bf16x2_sm120(byte: Uint32, *, loc=None, ip=None) -> Uint32:
     """Convert one UE8M0 byte via SM120a hardware cvt and broadcast to bf16x2."""
     return Uint32(
         llvm.inline_asm(
@@ -1661,9 +1659,7 @@ class _Mxfp8PrefillKernel:
         self.epi_units_per_row = (self.tile_n * 2) // 16
         self.epi_swz_mask = min(self.epi_units_per_row, 8) - 1
         self.epi_rows_per_pass = (
-            self.tile_m
-            if self.tile_m * self.tile_n * 2 <= pipe_bytes
-            else self.warp_m
+            self.tile_m if self.tile_m * self.tile_n * 2 <= pipe_bytes else self.warp_m
         )
         self.epi_passes = self.tile_m // self.epi_rows_per_pass
         epi_bytes = self.epi_rows_per_pass * self.tile_n * 2
@@ -1902,9 +1898,9 @@ class _Mxfp8PrefillKernel:
             (self.b_units + self.cta_threads - 1) // self.cta_threads
         ):
             u = Int32(i * self.cta_threads) + tid
-            if cutlass.const_expr(
-                self.b_units % self.cta_threads == 0
-            ) or u < Int32(self.b_units):
+            if cutlass.const_expr(self.b_units % self.cta_threads == 0) or u < Int32(
+                self.b_units
+            ):
                 row = u // Int32(self.b_units_per_row)
                 col = u - row * Int32(self.b_units_per_row)
                 col_sw = col ^ (row & Int32(self.b_swz_mask))
@@ -1933,9 +1929,9 @@ class _Mxfp8PrefillKernel:
             (self.a_units + self.cta_threads - 1) // self.cta_threads
         ):
             u = Int32(i * self.cta_threads) + tid
-            if cutlass.const_expr(
-                self.a_units % self.cta_threads == 0
-            ) or u < Int32(self.a_units):
+            if cutlass.const_expr(self.a_units % self.cta_threads == 0) or u < Int32(
+                self.a_units
+            ):
                 row = u // Int32(self.a_units_per_row)
                 col = u - row * Int32(self.a_units_per_row)
                 col_sw = col ^ (row & Int32(self.a_swz_mask))
@@ -2036,9 +2032,7 @@ class _Mxfp8PrefillKernel:
                 )
                 b_f8s = (bf0, bf1, bf2, bf3)
                 for jj in cutlass.range_constexpr(4):
-                    b0, b1 = _cvt_e4m3x4_scaled_bf16x2x2_sm120(
-                        b_f8s[jj], sc_lo, sc_hi
-                    )
+                    b0, b1 = _cvt_e4m3x4_scaled_bf16x2x2_sm120(b_f8s[jj], sc_lo, sc_hi)
                     for mb in cutlass.range_constexpr(self.m_blocks):
                         d0, d1, d2, d3 = bf16_mma_m16n8k16_f32(
                             acc[mb, jj, 0],
@@ -2179,9 +2173,9 @@ class _Mxfp8PrefillKernel:
                 (epi_units + self.cta_threads - 1) // self.cta_threads
             ):
                 u = Int32(i * self.cta_threads) + tid
-                if cutlass.const_expr(
-                    epi_units % self.cta_threads == 0
-                ) or u < Int32(epi_units):
+                if cutlass.const_expr(epi_units % self.cta_threads == 0) or u < Int32(
+                    epi_units
+                ):
                     row = u // Int32(self.epi_units_per_row)
                     col_u = u - row * Int32(self.epi_units_per_row)
                     global_row = pass_row_start + row
@@ -2189,10 +2183,9 @@ class _Mxfp8PrefillKernel:
                         self.m % self.tile_m == 0
                     ) or global_row < Int32(self.m):
                         col_sw = col_u ^ (row & Int32(self.epi_swz_mask))
-                        s_addr = (
-                            smem_base
-                            + (row * Int32(self.epi_units_per_row) + col_sw) * Int32(16)
-                        )
+                        s_addr = smem_base + (
+                            row * Int32(self.epi_units_per_row) + col_sw
+                        ) * Int32(16)
                         v0, v1, v2, v3 = ld_shared_v4_u32(s_addr)
                         off = (
                             c_group
@@ -2205,15 +2198,9 @@ class _Mxfp8PrefillKernel:
                             )
                         else:
                             st_global_u32(get_ptr_as_int64(c_flat, off), v0)
-                            st_global_u32(
-                                get_ptr_as_int64(c_flat, off + Int64(2)), v1
-                            )
-                            st_global_u32(
-                                get_ptr_as_int64(c_flat, off + Int64(4)), v2
-                            )
-                            st_global_u32(
-                                get_ptr_as_int64(c_flat, off + Int64(6)), v3
-                            )
+                            st_global_u32(get_ptr_as_int64(c_flat, off + Int64(2)), v1)
+                            st_global_u32(get_ptr_as_int64(c_flat, off + Int64(4)), v2)
+                            st_global_u32(get_ptr_as_int64(c_flat, off + Int64(6)), v3)
             if cutlass.const_expr(self.epi_passes > 1):
                 cute.arch.sync_threads()
 
@@ -2299,9 +2286,7 @@ def _compile(
     device: torch.device,
 ) -> _Mxfp8Launch:
     device_index = int(device.index if device.index is not None else 0)
-    prefill_cfg = _prefill_tile_config(
-        b_major=b_major, groups=groups, m=m, n=n, k=k
-    )
+    prefill_cfg = _prefill_tile_config(b_major=b_major, groups=groups, m=m, n=n, k=k)
     if prefill_cfg is not None:
         tile_m, tile_n, tile_k, stages, m_warps = prefill_cfg
         cta_threads = 32 * m_warps * (tile_n // 32)

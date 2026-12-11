@@ -350,8 +350,18 @@ def test_fused_tf32_preparation_carries_resolved_pdl_and_separates_cache(monkeyp
             tensors={
                 name: torch.empty((1,))
                 for name in (
-                    "x", "residual", "out", "prev_post", "prev_comb",
-                    "partials", "fn", "norm", "scale", "bias", "mix", "y",
+                    "x",
+                    "residual",
+                    "out",
+                    "prev_post",
+                    "prev_comb",
+                    "partials",
+                    "fn",
+                    "norm",
+                    "scale",
+                    "bias",
+                    "mix",
+                    "y",
                 )
             },
         ),
@@ -404,17 +414,34 @@ def test_fused_tf32_preparation_carries_resolved_pdl_and_separates_cache(monkeyp
     monkeypatch.setattr(
         _fused_tf32,
         "_launch",
-        lambda kernel, family, operands, *, _prepared, constants: launched.append(_prepared),
+        lambda kernel, family, operands, *, _prepared, constants: launched.append(
+            _prepared
+        ),
     )
     t = torch.empty((2, 4, 64), dtype=torch.bfloat16)
     _fused_tf32.partial(
-        x=t[:, 0], residual=t, prev_post=torch.empty((2, 4)), prev_comb=torch.empty((2, 4, 4)),
-        fn=torch.empty((24, 256)), partials=torch.empty((2, 2, 26)), out=t, _prepared="P",
+        x=t[:, 0],
+        residual=t,
+        prev_post=torch.empty((2, 4)),
+        prev_comb=torch.empty((2, 4, 4)),
+        fn=torch.empty((24, 256)),
+        partials=torch.empty((2, 2, 26)),
+        out=t,
+        _prepared="P",
     )
     _fused_tf32.finalize(
-        residual=t, partials=torch.empty((2, 2, 26)), scale=torch.empty((3,)),
-        bias=torch.empty((24,)), y=t[:, 0], post=torch.empty((2, 4)),
-        comb=torch.empty((2, 4, 4)), norm_weight=torch.empty((64,), dtype=torch.bfloat16),
-        rms_eps=1e-6, hc_eps=1e-6, norm_eps=1e-6, sinkhorn_iters=20, _prepared="F",
+        residual=t,
+        partials=torch.empty((2, 2, 26)),
+        scale=torch.empty((3,)),
+        bias=torch.empty((24,)),
+        y=t[:, 0],
+        post=torch.empty((2, 4)),
+        comb=torch.empty((2, 4, 4)),
+        norm_weight=torch.empty((64,), dtype=torch.bfloat16),
+        rms_eps=1e-6,
+        hc_eps=1e-6,
+        norm_eps=1e-6,
+        sinkhorn_iters=20,
+        _prepared="F",
     )
     assert launched == ["P", "F"]

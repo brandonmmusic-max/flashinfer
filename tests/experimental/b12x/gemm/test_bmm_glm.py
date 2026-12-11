@@ -116,12 +116,9 @@ def test_mxfp8_bmm_prefill_dispatch_gates_on_ptx92_support(monkeypatch):
     from b12x.gemm._shared import mxfp8_bmm
 
     monkeypatch.setattr(mxfp8_bmm, "_supports_ptx92_e4m3_to_bf16", lambda: True)
-    assert (
-        mxfp8_bmm._prefill_tile_config(
-            b_major=mxfp8_bmm._BMajor.K, groups=16, m=64, n=512, k=256
-        )
-        == (64, 128, mxfp8_bmm._TILE_K, 2, 1)
-    )
+    assert mxfp8_bmm._prefill_tile_config(
+        b_major=mxfp8_bmm._BMajor.K, groups=16, m=64, n=512, k=256
+    ) == (64, 128, mxfp8_bmm._TILE_K, 2, 1)
     assert (
         mxfp8_bmm._prefill_tile_config(
             b_major=mxfp8_bmm._BMajor.K, groups=16, m=63, n=512, k=256

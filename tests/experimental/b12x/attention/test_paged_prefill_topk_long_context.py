@@ -499,7 +499,9 @@ def test_packed_contiguous_unsorted_seqlens_and_empty_trailing_chunks(
             assert float(got_scores.min().item()) >= float(kth.item()) - 1e-4
 
 
-def test_prepare_shared_paged_supertile_avoids_allocation_when_max_seqlen_omitted() -> None:
+def test_prepare_shared_paged_supertile_avoids_allocation_when_max_seqlen_omitted() -> (
+    None
+):
     """Omitting active_width passes has_max_seqlen=0 with no amax reduction or temp tensor."""
     from b12x.attention.dsa_indexer import paged as paged_mod
 

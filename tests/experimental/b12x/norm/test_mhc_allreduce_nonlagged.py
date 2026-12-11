@@ -152,7 +152,9 @@ def test_nonlagged_allreduce_mhc_simulated_tp2(tokens: int, has_addend: bool):
     hidden = 4096
     world_size = 2
     sm_count = torch.cuda.get_device_properties(dev).multi_processor_count
-    assert supports_nonlagged_allreduce_mhc(dev, tokens, hidden, torch.bfloat16, world_size)
+    assert supports_nonlagged_allreduce_mhc(
+        dev, tokens, hidden, torch.bfloat16, world_size
+    )
 
     torch.manual_seed(100 + tokens + (1000 if has_addend else 0))
     x0 = torch.randn(tokens, hidden, dtype=torch.bfloat16, device=dev) * 0.25
@@ -177,7 +179,9 @@ def test_nonlagged_allreduce_mhc_simulated_tp2(tokens: int, has_addend: bool):
     fn = torch.randn(24, 4 * hidden, dtype=torch.float32, device=dev) * 0.02
     scale = torch.tensor([0.1, 0.1, 0.1], dtype=torch.float32, device=dev)
     bias = torch.randn(24, dtype=torch.float32, device=dev) * 0.05
-    norm_w = (torch.randn(hidden, dtype=torch.bfloat16, device=dev) * 0.1 + 1.0).contiguous()
+    norm_w = (
+        torch.randn(hidden, dtype=torch.bfloat16, device=dev) * 0.1 + 1.0
+    ).contiguous()
 
     packs = hidden // 8
     shard_packs = tokens * packs + 32
@@ -257,7 +261,9 @@ def test_nonlagged_allreduce_mhc_simulated_tp2(tokens: int, has_addend: bool):
     torch.cuda.synchronize()
 
     # Incoming sentinel slot cleared and epoch incremented.
-    assert int(rank_slots[0][0][in_off : in_off + tokens * hidden * 2].max().item()) == 0
+    assert (
+        int(rank_slots[0][0][in_off : in_off + tokens * hidden * 2].max().item()) == 0
+    )
     epoch = (
         sig_buf[_PLAIN_GRAPH_EPOCH_OFFSET : _PLAIN_GRAPH_EPOCH_OFFSET + 4]
         .view(torch.uint32)
@@ -321,7 +327,9 @@ def test_nonlagged_allreduce_mhc_geometries_and_unaligned_weights(
         torch.randn(tokens, 4, 4, dtype=torch.float32, device=dev), dim=-1
     )
     # Intentionally misalign fn and norm_weight by 1 element to cover scalar fallback paths.
-    fn_backing = torch.randn(24 * 4 * hidden + 1, dtype=torch.float32, device=dev) * 0.02
+    fn_backing = (
+        torch.randn(24 * 4 * hidden + 1, dtype=torch.float32, device=dev) * 0.02
+    )
     fn = fn_backing[1:].view(24, 4 * hidden)
     norm_backing = torch.randn(hidden + 1, dtype=norm_dtype, device=dev) * 0.1 + 1.0
     norm_w = norm_backing[1:]
@@ -333,7 +341,8 @@ def test_nonlagged_allreduce_mhc_geometries_and_unaligned_weights(
     region_packs = 64
     slot_bytes = (region_packs + world_size * shard_packs) * 16
     rank_slots = [
-        torch.zeros(slot_bytes, dtype=torch.uint8, device=dev) for _ in range(world_size)
+        torch.zeros(slot_bytes, dtype=torch.uint8, device=dev)
+        for _ in range(world_size)
     ]
     peer_tbl = torch.zeros(_MAX_RANKS, dtype=torch.uint64, device=dev)
     for r in range(world_size):
@@ -463,8 +472,23 @@ def test_nonlagged_allreduce_mhc_cuda_graph_replay():
 
     for _ in range(3):
         runner(
-            0, 0, x, residual, prev_post, prev_comb, fn, scale, bias, norm_w,
-            partials, out, post_out, comb_out, y, shard_packs=0, input_addend=addend,
+            0,
+            0,
+            x,
+            residual,
+            prev_post,
+            prev_comb,
+            fn,
+            scale,
+            bias,
+            norm_w,
+            partials,
+            out,
+            post_out,
+            comb_out,
+            y,
+            shard_packs=0,
+            input_addend=addend,
         )
     torch.cuda.synchronize()
     expected_out = out.clone()
@@ -473,8 +497,23 @@ def test_nonlagged_allreduce_mhc_cuda_graph_replay():
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         runner(
-            0, 0, x, residual, prev_post, prev_comb, fn, scale, bias, norm_w,
-            partials, out, post_out, comb_out, y, shard_packs=0, input_addend=addend,
+            0,
+            0,
+            x,
+            residual,
+            prev_post,
+            prev_comb,
+            fn,
+            scale,
+            bias,
+            norm_w,
+            partials,
+            out,
+            post_out,
+            comb_out,
+            y,
+            shard_packs=0,
+            input_addend=addend,
         )
     out.zero_()
     y.zero_()
@@ -524,7 +563,9 @@ def _live_tp_worker(rank: int, world_size: int, port: int):
             torch.randn(tokens, hidden, dtype=torch.bfloat16, device=dev) * 0.25
             for _ in range(world_size)
         ]
-        residual = torch.randn(tokens, 4, hidden, dtype=torch.bfloat16, device=dev) * 0.25
+        residual = (
+            torch.randn(tokens, 4, hidden, dtype=torch.bfloat16, device=dev) * 0.25
+        )
         prev_post = torch.rand(tokens, 4, dtype=torch.float32, device=dev) * 2.0
         prev_comb = torch.softmax(
             torch.randn(tokens, 4, 4, dtype=torch.float32, device=dev), dim=-1
@@ -532,7 +573,9 @@ def _live_tp_worker(rank: int, world_size: int, port: int):
         fn = torch.randn(24, 4 * hidden, dtype=torch.float32, device=dev) * 0.02
         scale = torch.tensor([0.1, 0.1, 0.1], dtype=torch.float32, device=dev)
         bias = torch.randn(24, dtype=torch.float32, device=dev) * 0.05
-        norm_w = (torch.randn(hidden, dtype=torch.bfloat16, device=dev) * 0.1 + 1.0).contiguous()
+        norm_w = (
+            torch.randn(hidden, dtype=torch.bfloat16, device=dev) * 0.1 + 1.0
+        ).contiguous()
 
         ar_out = torch.empty(tokens, hidden, dtype=torch.bfloat16, device=dev)
         ar_plan = rt.plan(all_x[rank], out=ar_out)
@@ -540,7 +583,9 @@ def _live_tp_worker(rank: int, world_size: int, port: int):
 
         def _prep_ar(st):
             st.bind_input(all_x[rank])
-            return PreparedCall(run=lambda: st.run_plain(all_x[rank], ar_out), owners=(rt,))
+            return PreparedCall(
+                run=lambda: st.run_plain(all_x[rank], ar_out), owners=(rt,)
+            )
 
         dist.barrier()
         sess.prepare(
@@ -594,18 +639,47 @@ def _live_tp_worker(rank: int, world_size: int, port: int):
             # 1) Fused without addend
             p_addr, s_addr, sp, rp, dsel, sb = oneshot_channel_sentinel_params(channel)
             runners[(False, dsel, sb if dsel else 0)](
-                p_addr, s_addr, all_x[rank], residual, prev_post, prev_comb,
-                fn, scale, bias, norm_w, partials, out_plain, post_plain, comb_plain, y_plain,
-                shard_packs=sp, payload_ready_region_packs=rp,
+                p_addr,
+                s_addr,
+                all_x[rank],
+                residual,
+                prev_post,
+                prev_comb,
+                fn,
+                scale,
+                bias,
+                norm_w,
+                partials,
+                out_plain,
+                post_plain,
+                comb_plain,
+                y_plain,
+                shard_packs=sp,
+                payload_ready_region_packs=rp,
             )
             # 2) Interleaved standalone OneshotAllReduce on same channel
             rt.all_reduce(all_x[rank], out=ar_out, plan=ar_plan)
             # 3) Fused with addend
             p_addr, s_addr, sp, rp, dsel, sb = oneshot_channel_sentinel_params(channel)
             runners[(True, dsel, sb if dsel else 0)](
-                p_addr, s_addr, all_x[rank], residual, prev_post, prev_comb,
-                fn, scale, bias, norm_w, partials, out_add, post_add, comb_add, y_add,
-                shard_packs=sp, payload_ready_region_packs=rp, input_addend=all_add[rank],
+                p_addr,
+                s_addr,
+                all_x[rank],
+                residual,
+                prev_post,
+                prev_comb,
+                fn,
+                scale,
+                bias,
+                norm_w,
+                partials,
+                out_add,
+                post_add,
+                comb_add,
+                y_add,
+                shard_packs=sp,
+                payload_ready_region_packs=rp,
+                input_addend=all_add[rank],
             )
 
         # Eager warmup + parity
@@ -615,12 +689,34 @@ def _live_tp_worker(rank: int, world_size: int, port: int):
         torch.cuda.synchronize()
 
         ref_p = _nonlagged_reference(
-            all_x, [None] * world_size, residual, prev_post, prev_comb,
-            fn, scale, bias, norm_w, rms_eps=1e-6, hc_eps=1e-6, norm_eps=1e-5, sinkhorn_iters=20,
+            all_x,
+            [None] * world_size,
+            residual,
+            prev_post,
+            prev_comb,
+            fn,
+            scale,
+            bias,
+            norm_w,
+            rms_eps=1e-6,
+            hc_eps=1e-6,
+            norm_eps=1e-5,
+            sinkhorn_iters=20,
         )
         ref_a = _nonlagged_reference(
-            all_x, all_add, residual, prev_post, prev_comb,
-            fn, scale, bias, norm_w, rms_eps=1e-6, hc_eps=1e-6, norm_eps=1e-5, sinkhorn_iters=20,
+            all_x,
+            all_add,
+            residual,
+            prev_post,
+            prev_comb,
+            fn,
+            scale,
+            bias,
+            norm_w,
+            rms_eps=1e-6,
+            hc_eps=1e-6,
+            norm_eps=1e-5,
+            sinkhorn_iters=20,
         )
         torch.testing.assert_close(out_plain, ref_p[0], rtol=1e-2, atol=8e-3)
         torch.testing.assert_close(out_add, ref_a[0], rtol=1e-2, atol=8e-3)
@@ -699,7 +795,9 @@ def test_compile_and_partial_kernel_reject_invalid_geometry() -> None:
 
     # Invalid hidden sizes (not in NONLAGGED_AR_MHC_HIDDEN_SIZES or not divisible by 32).
     with pytest.raises(ValueError, match="hidden"):
-        AllReduceMhcNonLaggedPartialKernel(4100, world_size=2, rank=0, tile_m=16, splits=4)
+        AllReduceMhcNonLaggedPartialKernel(
+            4100, world_size=2, rank=0, tile_m=16, splits=4
+        )
     with pytest.raises(ValueError, match="hidden"):
         NonLaggedGramFinalizeKernel(4100, 4, 1e-5, 1e-5, 1e-5, 20, True)
     with pytest.raises(ValueError, match="hidden"):
@@ -709,7 +807,9 @@ def test_compile_and_partial_kernel_reject_invalid_geometry() -> None:
 
     # Invalid world_size when has_allreduce=True and has_allreduce=False.
     with pytest.raises(ValueError, match="world_size"):
-        AllReduceMhcNonLaggedPartialKernel(4096, world_size=5, rank=0, tile_m=16, splits=4)
+        AllReduceMhcNonLaggedPartialKernel(
+            4096, world_size=5, rank=0, tile_m=16, splits=4
+        )
     with pytest.raises(ValueError, match="world_size"):
         compile_nonlagged_allreduce_mhc(
             0, 4096, 5, 0, 16, 1e-5, 1e-5, 1e-5, 20, torch.bfloat16
@@ -789,7 +889,9 @@ def test_nonlagged_rmsnorm_cancellation_matches_bf16_oracle():
     residual[0, 1, :] = -256.0
     residual[0, 1, 0] = -255.0
     prev_post = torch.zeros((1, 4), dtype=torch.float32, device=device)
-    prev_comb = torch.eye(4, dtype=torch.float32, device=device).unsqueeze(0).contiguous()
+    prev_comb = (
+        torch.eye(4, dtype=torch.float32, device=device).unsqueeze(0).contiguous()
+    )
     fn = torch.zeros((24, 4 * hidden), dtype=torch.float32, device=device)
     scale = torch.zeros((3,), dtype=torch.float32, device=device)
     bias = torch.zeros((24,), dtype=torch.float32, device=device)
@@ -879,9 +981,17 @@ def test_nonlagged_workspace_dtype_device_stream_and_sm_budget_guards(monkeypatc
     monkeypatch.setattr(mod, "b12x_compile", fake_compile)
     monkeypatch.setattr(mod, "run_compiled", fake_run_compiled)
     monkeypatch.setattr(mod, "cuda_stream_from_int_or_current", fake_stream_resolve)
-    monkeypatch.setattr(mod, "current_cuda_stream", lambda: ("compile_stream", active_device[0]))
+    monkeypatch.setattr(
+        mod, "current_cuda_stream", lambda: ("compile_stream", active_device[0])
+    )
     monkeypatch.setattr(mod, "attach_programs", lambda fn, *progs: fn)
-    monkeypatch.setattr(mod, "_available_sm_count", lambda dev, *, stream=None, available_sms=None: 128 if available_sms is None else available_sms)
+    monkeypatch.setattr(
+        mod,
+        "_available_sm_count",
+        lambda dev, *, stream=None, available_sms=None: (
+            128 if available_sms is None else available_sms
+        ),
+    )
     monkeypatch.setattr(mod.torch.cuda, "get_device_capability", lambda dev: (12, 0))
 
     # Green Context / low SM budget rejected at eligibility and compile time.
@@ -941,8 +1051,22 @@ def test_nonlagged_workspace_dtype_device_stream_and_sm_budget_guards(monkeypatc
     bad_bf16_partials = _FakeTensor((req,), torch.bfloat16, dev1, ptr=0x2000)
     with pytest.raises(ValueError, match="contiguous torch.float32 partials"):
         runner(
-            0x1000, 0x2000, t_x, t_res, t_pp, t_pc, t_fn, t_sc, t_bi, t_nw,
-            bad_bf16_partials, t_out, t_po, t_co, t_y, shard_packs=hidden // 8,
+            0x1000,
+            0x2000,
+            t_x,
+            t_res,
+            t_pp,
+            t_pc,
+            t_fn,
+            t_sc,
+            t_bi,
+            t_nw,
+            bad_bf16_partials,
+            t_out,
+            t_po,
+            t_co,
+            t_y,
+            shard_packs=hidden // 8,
         )
     assert launched == []
 
@@ -953,8 +1077,22 @@ def test_nonlagged_workspace_dtype_device_stream_and_sm_budget_guards(monkeypatc
     bad_bf16_post_out = _FakeTensor((1, 4), torch.bfloat16, dev1, ptr=0x3000)
     with pytest.raises(ValueError, match="contiguous torch.float32 post_out"):
         runner(
-            0x1000, 0x2000, t_x, t_res, t_pp, t_pc, t_fn, t_sc, t_bi, t_nw,
-            good_partials, t_out, bad_bf16_post_out, t_co, t_y, shard_packs=hidden // 8,
+            0x1000,
+            0x2000,
+            t_x,
+            t_res,
+            t_pp,
+            t_pc,
+            t_fn,
+            t_sc,
+            t_bi,
+            t_nw,
+            good_partials,
+            t_out,
+            bad_bf16_post_out,
+            t_co,
+            t_y,
+            shard_packs=hidden // 8,
         )
     assert launched == []
 
@@ -963,8 +1101,21 @@ def test_nonlagged_workspace_dtype_device_stream_and_sm_budget_guards(monkeypatc
     )
     with pytest.raises(ValueError, match="contiguous torch.float32 comb_out"):
         runner(
-            0x1000, 0x2000, t_x, t_res, t_pp, t_pc, t_fn, t_sc, t_bi, t_nw,
-            good_partials, t_out, t_po, bad_noncontig_comb_out, t_y,
+            0x1000,
+            0x2000,
+            t_x,
+            t_res,
+            t_pp,
+            t_pc,
+            t_fn,
+            t_sc,
+            t_bi,
+            t_nw,
+            good_partials,
+            t_out,
+            t_po,
+            bad_noncontig_comb_out,
+            t_y,
             shard_packs=hidden // 8,
         )
     assert launched == []
@@ -972,8 +1123,22 @@ def test_nonlagged_workspace_dtype_device_stream_and_sm_budget_guards(monkeypatc
     bad_short_y = _FakeTensor((1, hidden - 8), torch.bfloat16, dev1, ptr=0x3000)
     with pytest.raises(ValueError, match="requires y with at least"):
         runner(
-            0x1000, 0x2000, t_x, t_res, t_pp, t_pc, t_fn, t_sc, t_bi, t_nw,
-            good_partials, t_out, t_po, t_co, bad_short_y, shard_packs=hidden // 8,
+            0x1000,
+            0x2000,
+            t_x,
+            t_res,
+            t_pp,
+            t_pc,
+            t_fn,
+            t_sc,
+            t_bi,
+            t_nw,
+            good_partials,
+            t_out,
+            t_po,
+            t_co,
+            bad_short_y,
+            shard_packs=hidden // 8,
         )
     assert launched == []
 
@@ -981,18 +1146,48 @@ def test_nonlagged_workspace_dtype_device_stream_and_sm_budget_guards(monkeypatc
     wrong_stream = SimpleNamespace(device=torch.device("cuda", 0), cuda_stream=0xDEAD)
     with pytest.raises(ValueError, match="got stream on cuda:0"):
         runner(
-            0x1000, 0x2000, t_x, t_res, t_pp, t_pc, t_fn, t_sc, t_bi, t_nw,
-            good_partials, t_out, t_po, t_co, t_y, shard_packs=hidden // 8,
+            0x1000,
+            0x2000,
+            t_x,
+            t_res,
+            t_pp,
+            t_pc,
+            t_fn,
+            t_sc,
+            t_bi,
+            t_nw,
+            good_partials,
+            t_out,
+            t_po,
+            t_co,
+            t_y,
+            shard_packs=hidden // 8,
             stream=wrong_stream,
         )
     assert launched == []
 
     # Runtime Green Context stream with 8 SMs is rejected before peer wait.
-    monkeypatch.setattr(mod, "_available_sm_count", lambda dev, *, stream=None, available_sms=None: 8)
+    monkeypatch.setattr(
+        mod, "_available_sm_count", lambda dev, *, stream=None, available_sms=None: 8
+    )
     with pytest.raises(ValueError, match="exceeds stream SM budget"):
         runner(
-            0x1000, 0x2000, t_x, t_res, t_pp, t_pc, t_fn, t_sc, t_bi, t_nw,
-            good_partials, t_out, t_po, t_co, t_y, shard_packs=hidden // 8,
+            0x1000,
+            0x2000,
+            t_x,
+            t_res,
+            t_pp,
+            t_pc,
+            t_fn,
+            t_sc,
+            t_bi,
+            t_nw,
+            good_partials,
+            t_out,
+            t_po,
+            t_co,
+            t_y,
+            shard_packs=hidden // 8,
         )
     assert launched == []
 
@@ -1000,12 +1195,28 @@ def test_nonlagged_workspace_dtype_device_stream_and_sm_budget_guards(monkeypatc
     # and records the spin-barrier CTA floor for CUDA graph capture.
     from b12x._lib.utils.device import track_capture_min_compute_sms
 
-    monkeypatch.setattr(mod, "_available_sm_count", lambda dev, *, stream=None, available_sms=None: 128)
+    monkeypatch.setattr(
+        mod, "_available_sm_count", lambda dev, *, stream=None, available_sms=None: 128
+    )
     active_device[0] = 0
     with track_capture_min_compute_sms() as captured:
         runner(
-            0x1000, 0x2000, t_x, t_res, t_pp, t_pc, t_fn, t_sc, t_bi, t_nw,
-            good_partials, t_out, t_po, t_co, t_y, shard_packs=hidden // 8,
+            0x1000,
+            0x2000,
+            t_x,
+            t_res,
+            t_pp,
+            t_pc,
+            t_fn,
+            t_sc,
+            t_bi,
+            t_nw,
+            good_partials,
+            t_out,
+            t_po,
+            t_co,
+            t_y,
+            shard_packs=hidden // 8,
         )
     assert captured["min_compute_sms"] == splits
     assert stream_devices_seen == [(1, None)]
@@ -1039,14 +1250,22 @@ def test_nonlagged_cross_device_current_stream_cuda():
     )
     with torch.cuda.device(dev1):
         gen = torch.Generator(device="cpu").manual_seed(1764)
-        x = (torch.randn((1, hidden), generator=gen, dtype=torch.bfloat16) * 0.2).to(dev1)
-        residual = (torch.randn((1, 4, hidden), generator=gen, dtype=torch.bfloat16) * 0.2).to(dev1)
+        x = (torch.randn((1, hidden), generator=gen, dtype=torch.bfloat16) * 0.2).to(
+            dev1
+        )
+        residual = (
+            torch.randn((1, 4, hidden), generator=gen, dtype=torch.bfloat16) * 0.2
+        ).to(dev1)
         prev_post = torch.softmax(torch.randn((1, 4), generator=gen), dim=-1).to(dev1)
-        prev_comb = torch.softmax(torch.randn((1, 4, 4), generator=gen), dim=-1).to(dev1)
+        prev_comb = torch.softmax(torch.randn((1, 4, 4), generator=gen), dim=-1).to(
+            dev1
+        )
         fn = (torch.randn((24, 4 * hidden), generator=gen) * 0.02).to(dev1)
         scale = torch.tensor([0.1, 0.1, 0.1], dtype=torch.float32, device=dev1)
         bias = (torch.randn((24,), generator=gen) * 0.05).to(dev1)
-        norm_weight = (torch.randn((hidden,), generator=gen, dtype=torch.bfloat16) * 0.1 + 1.0).to(dev1)
+        norm_weight = (
+            torch.randn((hidden,), generator=gen, dtype=torch.bfloat16) * 0.1 + 1.0
+        ).to(dev1)
         partials = torch.empty(
             nonlagged_ar_mhc_partials_shape(1, hidden, sm_count),
             dtype=torch.float32,
@@ -1061,13 +1280,41 @@ def test_nonlagged_cross_device_current_stream_cuda():
     with torch.cuda.device(dev0), torch.cuda.stream(nondefault_s0):
         with pytest.raises(ValueError, match="got stream on cuda:0"):
             runner(
-                0, 0, x, residual, prev_post, prev_comb, fn, scale, bias, norm_weight,
-                partials, out, post_out, comb_out, y, shard_packs=hidden // 8,
+                0,
+                0,
+                x,
+                residual,
+                prev_post,
+                prev_comb,
+                fn,
+                scale,
+                bias,
+                norm_weight,
+                partials,
+                out,
+                post_out,
+                comb_out,
+                y,
+                shard_packs=hidden // 8,
                 stream=nondefault_s0,
             )
         runner(
-            0, 0, x, residual, prev_post, prev_comb, fn, scale, bias, norm_weight,
-            partials, out, post_out, comb_out, y, shard_packs=hidden // 8,
+            0,
+            0,
+            x,
+            residual,
+            prev_post,
+            prev_comb,
+            fn,
+            scale,
+            bias,
+            norm_weight,
+            partials,
+            out,
+            post_out,
+            comb_out,
+            y,
+            shard_packs=hidden // 8,
         )
     torch.cuda.synchronize(dev1)
     ref_res, ref_post, ref_comb, ref_y = _nonlagged_reference(

@@ -150,9 +150,13 @@ class FusedTensorCoreSigmoidRouterKernel:
         if not 1 <= max_rows <= TC_MAX_ROWS:
             raise ValueError(f"tensor-core router supports 1..{TC_MAX_ROWS} rows")
         if experts <= 0 or experts % 32 != 0 or experts > 1024:
-            raise ValueError("tensor-core router requires experts divisible by 32 (<= 1024)")
+            raise ValueError(
+                "tensor-core router requires experts divisible by 32 (<= 1024)"
+            )
         if not 1 <= top_k <= min(32, experts):
-            raise ValueError("tensor-core router requires 1 <= top_k <= min(32, experts)")
+            raise ValueError(
+                "tensor-core router requires 1 <= top_k <= min(32, experts)"
+            )
 
         self.chunk_k = tc_chunk_k(hidden)
         chunks = int(hidden) // self.chunk_k
@@ -385,10 +389,9 @@ class FusedTensorCoreSigmoidRouterKernel:
                         feature = first + group + (8 if e >= 2 else 0)
                         row = Int32(mt * 8) + quad * 2 + (e % 2)
                         if row < rows:
-                            addr = (
-                                logits_base
-                                + (Int64(row) * logits_stride + Int64(feature)) * Int64(4)
-                            )
+                            addr = logits_base + (
+                                Int64(row) * logits_stride + Int64(feature)
+                            ) * Int64(4)
                             _st_global_wb_f32(addr, total)
             cute.arch.sync_threads()
             if Int32(thread) == 0:
@@ -403,10 +406,26 @@ class FusedTensorCoreSigmoidRouterKernel:
             sbase = (Int64(n_tile) * self.split_k + Int64(k_split)) * tile_elems
             for mt in cutlass.range_constexpr(self.max_m_tiles):
                 if warp == Int32(mt % self.warps):
-                    t0 = acc[mt, 0] if cutlass.const_expr(self.warps == 1) else Float32(0.0)
-                    t1 = acc[mt, 1] if cutlass.const_expr(self.warps == 1) else Float32(0.0)
-                    t2 = acc[mt, 2] if cutlass.const_expr(self.warps == 1) else Float32(0.0)
-                    t3 = acc[mt, 3] if cutlass.const_expr(self.warps == 1) else Float32(0.0)
+                    t0 = (
+                        acc[mt, 0]
+                        if cutlass.const_expr(self.warps == 1)
+                        else Float32(0.0)
+                    )
+                    t1 = (
+                        acc[mt, 1]
+                        if cutlass.const_expr(self.warps == 1)
+                        else Float32(0.0)
+                    )
+                    t2 = (
+                        acc[mt, 2]
+                        if cutlass.const_expr(self.warps == 1)
+                        else Float32(0.0)
+                    )
+                    t3 = (
+                        acc[mt, 3]
+                        if cutlass.const_expr(self.warps == 1)
+                        else Float32(0.0)
+                    )
                     if cutlass.const_expr(self.warps > 1):
                         for w in cutlass.range_constexpr(self.warps):
                             pbase = ((mt * self.warps + w) * _LANES + lane) * 4
@@ -414,7 +433,9 @@ class FusedTensorCoreSigmoidRouterKernel:
                             t1 = t1 + partials[pbase + 1]
                             t2 = t2 + partials[pbase + 2]
                             t3 = t3 + partials[pbase + 3]
-                    vaddr = scratch_base + (sbase + Int64((mt * _LANES + lane) * 4)) * Int64(4)
+                    vaddr = scratch_base + (
+                        sbase + Int64((mt * _LANES + lane) * 4)
+                    ) * Int64(4)
                     _st_global_wb_v4_f32(vaddr, t0, t1, t2, t3)
             cute.arch.sync_threads()
             flag_addr = flags_base + Int64(n_tile) * Int64(4)
@@ -434,10 +455,9 @@ class FusedTensorCoreSigmoidRouterKernel:
                         s3 = Float32(0.0)
                         lane_off = Int64((mt * _LANES + lane) * 4)
                         for sp in cutlass.range_constexpr(self.split_k):
-                            raddr = (
-                                scratch_base
-                                + (tbase + Int64(sp) * tile_elems + lane_off) * Int64(4)
-                            )
+                            raddr = scratch_base + (
+                                tbase + Int64(sp) * tile_elems + lane_off
+                            ) * Int64(4)
                             v0, v1, v2, v3 = _ld_global_cg_v4_f32(raddr)
                             s0 = s0 + v0
                             s1 = s1 + v1
@@ -449,20 +469,24 @@ class FusedTensorCoreSigmoidRouterKernel:
                         r1 = r0 + 1
                         if r0 < rows:
                             _st_global_wb_f32(
-                                logits_base + (Int64(r0) * logits_stride + Int64(f_lo)) * Int64(4),
+                                logits_base
+                                + (Int64(r0) * logits_stride + Int64(f_lo)) * Int64(4),
                                 s0,
                             )
                             _st_global_wb_f32(
-                                logits_base + (Int64(r0) * logits_stride + Int64(f_hi)) * Int64(4),
+                                logits_base
+                                + (Int64(r0) * logits_stride + Int64(f_hi)) * Int64(4),
                                 s2,
                             )
                         if r1 < rows:
                             _st_global_wb_f32(
-                                logits_base + (Int64(r1) * logits_stride + Int64(f_lo)) * Int64(4),
+                                logits_base
+                                + (Int64(r1) * logits_stride + Int64(f_lo)) * Int64(4),
                                 s1,
                             )
                             _st_global_wb_f32(
-                                logits_base + (Int64(r1) * logits_stride + Int64(f_hi)) * Int64(4),
+                                logits_base
+                                + (Int64(r1) * logits_stride + Int64(f_hi)) * Int64(4),
                                 s3,
                             )
                 cute.arch.sync_threads()
@@ -479,17 +503,13 @@ class FusedTensorCoreSigmoidRouterKernel:
             groups = self.n // 32
             row_iters = (self.max_rows + self.warps - 1) // self.warps
             if cutlass.const_expr(self.has_correction_bias):
-                biases = [
-                    correction_bias[Int32(g * 32) + lane] for g in range(groups)
-                ]
+                biases = [correction_bias[Int32(g * 32) + lane] for g in range(groups)]
             for rg in cutlass.range_constexpr(row_iters):
                 row = Int32(rg * self.warps) + warp
                 if row < rows:
                     row_base = logits_base + Int64(row) * logits_stride * Int64(4)
                     raw = [
-                        ld_global_cg_f32(
-                            row_base + Int64(g * 32 + lane) * Int64(4)
-                        )
+                        ld_global_cg_f32(row_base + Int64(g * 32 + lane) * Int64(4))
                         for g in range(groups)
                     ]
                     sc = [_sigmoid_f32(raw[g]) for g in range(groups)]
@@ -529,7 +549,11 @@ class FusedTensorCoreSigmoidRouterKernel:
                         local_l = Float32(0.0)
                         local_s = Float32(0.0)
                         for g in cutlass.range_constexpr(groups):
-                            if has_winner and lane == owner_lane and Int32(g) == owner_g:
+                            if (
+                                has_winner
+                                and lane == owner_lane
+                                and Int32(g) == owner_g
+                            ):
                                 local_l = raw[g]
                                 local_s = sc[g]
                                 keys[g] = Uint32(0)
@@ -631,9 +655,7 @@ def compile_fused_sigmoid_router(
           a multiple of 32 up to 1024, `1 <= top_k <= min(32, experts)`, and
           `1 <= split_k <= 65535` dividing `hidden // tc_chunk_k(hidden)`.
     """
-    if any(
-        type(v) is not int for v in (hidden, experts, top_k, max_rows, split_k)
-    ):
+    if any(type(v) is not int for v in (hidden, experts, top_k, max_rows, split_k)):
         raise ValueError("router dimensions and tile sizes must be integers")
     if torch.device(device).type != "cuda":
         raise ValueError("fused sigmoid router requires a CUDA device")
@@ -784,7 +806,9 @@ def compile_fused_sigmoid_router(
             or logits.data_ptr() % 16
             or scratch.data_ptr() % 16
         ):
-            raise ValueError("source, weight, logits, and scratch must be 16-byte aligned")
+            raise ValueError(
+                "source, weight, logits, and scratch must be 16-byte aligned"
+            )
 
         with torch.cuda.device(ordinal):
             run_compiled(

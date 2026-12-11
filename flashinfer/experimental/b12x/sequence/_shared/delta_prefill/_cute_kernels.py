@@ -1657,9 +1657,7 @@ class _RecurrenceKernel:
             else (window & Int32(1)) * Int32(self.window_tiles) - window_begin + rank
         )
         expected_flag = (
-            Int32(1)
-            if cutlass.const_expr(self.linear_workspace)
-            else window + Int32(1)
+            Int32(1) if cutlass.const_expr(self.linear_workspace) else window + Int32(1)
         )
         head_base = head.to(Int64) * Int64(_HEAD_DIM * _HEAD_DIM)
 
@@ -2654,9 +2652,7 @@ def _compile_prologue(
     flag_count = (
         caps.tiles_capacity * caps.heads
         if getattr(binding._state, "linear_workspace", False)
-        else binding._state.workspace_windows
-        * binding._state.window_tiles
-        * caps.heads
+        else binding._state.workspace_windows * binding._state.window_tiles * caps.heads
     )
     kernel = _PrologueKernel(
         max_seqs=caps.max_seqs,

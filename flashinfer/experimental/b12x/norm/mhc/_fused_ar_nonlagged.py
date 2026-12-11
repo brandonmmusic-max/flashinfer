@@ -449,9 +449,7 @@ class AllReduceMhcNonLaggedPartialKernel:
             for sr in cutlass.range_constexpr(4):
                 c_lane = (
                     Float32(
-                        prev_comb[
-                            Int64(row) * Int64(16) + Int64(sr * 4) + Int64(qcol)
-                        ]
+                        prev_comb[Int64(row) * Int64(16) + Int64(sr * 4) + Int64(qcol)]
                     )
                     if in_bounds
                     else Float32(0)
@@ -474,9 +472,10 @@ class AllReduceMhcNonLaggedPartialKernel:
         else:
             k_half = Int32(0)
             n_grp = warp % 3
-            row0, row1 = (warp // 3) * Int32(16) + group, (warp // 3) * Int32(
-                16
-            ) + group + Int32(8)
+            row0, row1 = (
+                (warp // 3) * Int32(16) + group,
+                (warp // 3) * Int32(16) + group + Int32(8),
+            )
             mix = n_grp * Int32(8) + group
 
         for step in cutlass.range_constexpr(self.steps_per_split):
@@ -684,9 +683,7 @@ class AllReduceMhcNonLaggedPartialKernel:
                     (localrow * Int32(136) + qcol * Int32(8)) * Int32(2)
                 )
                 st_shared_v4_u32(a_row_ptr, o0w[0], o0w[1], o0w[2], o0w[3])
-                st_shared_v4_u32(
-                    a_row_ptr + Uint32(64), o1w[0], o1w[1], o1w[2], o1w[3]
-                )
+                st_shared_v4_u32(a_row_ptr + Uint32(64), o1w[0], o1w[1], o1w[2], o1w[3])
                 st_shared_v4_u32(
                     a_row_ptr + Uint32(128), o2w[0], o2w[1], o2w[2], o2w[3]
                 )
@@ -697,9 +694,7 @@ class AllReduceMhcNonLaggedPartialKernel:
 
             cute.arch.cp_async_wait_group(0)
             if const_expr(
-                self.device_slot_selection
-                and self.num_warps == 8
-                and step == 0
+                self.device_slot_selection and self.num_warps == 8 and step == 0
             ):
                 # Enforce hardware scoreboard wait on every thread's [epoch] load
                 # before CTA arrival so the final CTA cannot advance [epoch] early.
@@ -825,10 +820,14 @@ class AllReduceMhcNonLaggedPartialKernel:
                         NONLAGGED_AR_MHC_PARTIAL_COLS * self.splits
                     )
                     partials[
-                        rbase0 + Int64(n0 + Int32(1)) * Int64(self.splits) + Int64(split)
+                        rbase0
+                        + Int64(n0 + Int32(1)) * Int64(self.splits)
+                        + Int64(split)
                     ] = total[0] + half_sum[row0, n0]
                     partials[
-                        rbase0 + Int64(n0 + Int32(2)) * Int64(self.splits) + Int64(split)
+                        rbase0
+                        + Int64(n0 + Int32(2)) * Int64(self.splits)
+                        + Int64(split)
                     ] = total[1] + half_sum[row0, n0 + Int32(1)]
                 g_row1 = tile * Int32(self.tile_m) + row1
                 if g_row1 < tokens:
@@ -836,10 +835,14 @@ class AllReduceMhcNonLaggedPartialKernel:
                         NONLAGGED_AR_MHC_PARTIAL_COLS * self.splits
                     )
                     partials[
-                        rbase1 + Int64(n0 + Int32(1)) * Int64(self.splits) + Int64(split)
+                        rbase1
+                        + Int64(n0 + Int32(1)) * Int64(self.splits)
+                        + Int64(split)
                     ] = total[2] + half_sum[row1, n0]
                     partials[
-                        rbase1 + Int64(n0 + Int32(2)) * Int64(self.splits) + Int64(split)
+                        rbase1
+                        + Int64(n0 + Int32(2)) * Int64(self.splits)
+                        + Int64(split)
                     ] = total[3] + half_sum[row1, n0 + Int32(1)]
         else:
             if warp < Int32((self.tile_m // 16) * 3):
@@ -850,10 +853,14 @@ class AllReduceMhcNonLaggedPartialKernel:
                         NONLAGGED_AR_MHC_PARTIAL_COLS * self.splits
                     )
                     partials[
-                        rbase0 + Int64(n0 + Int32(1)) * Int64(self.splits) + Int64(split)
+                        rbase0
+                        + Int64(n0 + Int32(1)) * Int64(self.splits)
+                        + Int64(split)
                     ] = total[0]
                     partials[
-                        rbase0 + Int64(n0 + Int32(2)) * Int64(self.splits) + Int64(split)
+                        rbase0
+                        + Int64(n0 + Int32(2)) * Int64(self.splits)
+                        + Int64(split)
                     ] = total[1]
                 g_row1 = tile * Int32(self.tile_m) + row1
                 if g_row1 < tokens:
@@ -861,18 +868,20 @@ class AllReduceMhcNonLaggedPartialKernel:
                         NONLAGGED_AR_MHC_PARTIAL_COLS * self.splits
                     )
                     partials[
-                        rbase1 + Int64(n0 + Int32(1)) * Int64(self.splits) + Int64(split)
+                        rbase1
+                        + Int64(n0 + Int32(1)) * Int64(self.splits)
+                        + Int64(split)
                     ] = total[2]
                     partials[
-                        rbase1 + Int64(n0 + Int32(2)) * Int64(self.splits) + Int64(split)
+                        rbase1
+                        + Int64(n0 + Int32(2)) * Int64(self.splits)
+                        + Int64(split)
                     ] = total[3]
 
         if warp < self.load_warps and (lane % 4) == 0:
             row = tile * Int32(self.tile_m) + warp * Int32(8) + (lane // 4)
             if row < tokens:
-                rbase = Int64(row) * Int64(
-                    NONLAGGED_AR_MHC_PARTIAL_COLS * self.splits
-                )
+                rbase = Int64(row) * Int64(NONLAGGED_AR_MHC_PARTIAL_COLS * self.splits)
                 partials[rbase + Int64(split)] = sq_r_acc
 
         if const_expr(self.device_slot_selection and self.num_warps != 8):
@@ -979,9 +988,7 @@ class NonLaggedGramFinalizeKernel:
             )
             return _warp_allreduce_sum(v)
         elif const_expr(self.splits == 32):
-            return _warp_allreduce_sum(
-                ld_global_f32(col_base + Int64(lane) * Int64(4))
-            )
+            return _warp_allreduce_sum(ld_global_f32(col_base + Int64(lane) * Int64(4)))
         else:
             acc = Float32(0.0)
             sp = lane
@@ -1021,7 +1028,11 @@ class NonLaggedGramFinalizeKernel:
         s0 = Float32(scale[0]) if warp == Int32(0) else Float32(0.0)
         s1 = Float32(scale[1]) if warp == Int32(0) else Float32(0.0)
         s2 = Float32(scale[2]) if warp == Int32(0) else Float32(0.0)
-        b_pre = Float32(bias[lane]) if (warp == Int32(0) and lane < Int32(4)) else Float32(0.0)
+        b_pre = (
+            Float32(bias[lane])
+            if (warp == Int32(0) and lane < Int32(4))
+            else Float32(0.0)
+        )
         b_post = (
             Float32(bias[lane + Int32(4)])
             if (warp == Int32(0) and lane < Int32(4))
@@ -1459,9 +1470,7 @@ def compile_nonlagged_allreduce_mhc(
                 )
             record_min_compute_sms(runtime_grid_m * splits)
         peer_addr = int(peer_table_address) if has_allreduce else int(x.data_ptr())
-        sig_addr = (
-            int(signal_table_address) if device_slot_selection else peer_addr
-        )
+        sig_addr = int(signal_table_address) if device_slot_selection else peer_addr
         stream_int = stream.cuda_stream if hasattr(stream, "cuda_stream") else stream
         with torch.cuda.device(ordinal):
             cu_stream = cuda_stream_from_int_or_current(stream_int)
@@ -1469,16 +1478,25 @@ def compile_nonlagged_allreduce_mhc(
                 raw_partial,
                 (
                     make_ptr(
-                        cutlass.Uint64, peer_addr, cute.AddressSpace.gmem, assumed_align=8
+                        cutlass.Uint64,
+                        peer_addr,
+                        cute.AddressSpace.gmem,
+                        assumed_align=8,
                     ),
                     make_ptr(
-                        cutlass.Uint64, sig_addr, cute.AddressSpace.gmem, assumed_align=8
+                        cutlass.Uint64,
+                        sig_addr,
+                        cute.AddressSpace.gmem,
+                        assumed_align=8,
                     ),
                     make_ptr(
                         BFloat16, x.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
                     ),
                     make_ptr(
-                        BFloat16, add_t.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+                        BFloat16,
+                        add_t.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
                     ),
                     make_ptr(
                         BFloat16,
@@ -1508,7 +1526,10 @@ def compile_nonlagged_allreduce_mhc(
                         assumed_align=16,
                     ),
                     make_ptr(
-                        BFloat16, out.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+                        BFloat16,
+                        out.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
                     ),
                     Int64(int(shard_packs)),
                     Int64(int(payload_ready_region_packs)),
@@ -1520,7 +1541,10 @@ def compile_nonlagged_allreduce_mhc(
                 raw_finalize,
                 (
                     make_ptr(
-                        BFloat16, out.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+                        BFloat16,
+                        out.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
                     ),
                     make_ptr(
                         Float32,
@@ -1529,10 +1553,16 @@ def compile_nonlagged_allreduce_mhc(
                         assumed_align=16,
                     ),
                     make_ptr(
-                        Float32, scale.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                        Float32,
+                        scale.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=4,
                     ),
                     make_ptr(
-                        Float32, bias.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                        Float32,
+                        bias.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=4,
                     ),
                     make_ptr(
                         norm_cute_dt,

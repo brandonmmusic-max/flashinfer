@@ -172,7 +172,9 @@ _KEY_FIELDS = frozenset(KdaPrefillQuery.__dataclass_fields__) - {"max_state_slot
 
 
 def _encode_query(query: KdaPrefillQuery) -> dict[str, object]:
-    return {name: value for name, value in query.to_dict().items() if name in _KEY_FIELDS}
+    return {
+        name: value for name, value in query.to_dict().items() if name in _KEY_FIELDS
+    }
 
 
 SEGMENT_TUNING = TuningContract(
@@ -180,7 +182,9 @@ SEGMENT_TUNING = TuningContract(
     query_schema_version=1,
     config_schema_version=1,
     query_fields=_KEY_FIELDS,
-    config_fields=frozenset({"backend", "v_split", "k_split", "stages", "window_tiles"}),
+    config_fields=frozenset(
+        {"backend", "v_split", "k_split", "stages", "window_tiles"}
+    ),
     encode_query=_encode_query,
     encode_config=KdaPrefillConfig.to_dict,
     decode_config=KdaPrefillConfig.from_config,
@@ -189,7 +193,11 @@ SEGMENT_TUNING = TuningContract(
     default_config=_segment_default_config,
     knobs=(
         Knob(name="backend", values=(BACKEND,), binding=ParameterBinding.COMPILE),
-        Knob(name="v_split", values=_SEGMENT_V_SPLIT_CHOICES, binding=ParameterBinding.COMPILE),
+        Knob(
+            name="v_split",
+            values=_SEGMENT_V_SPLIT_CHOICES,
+            binding=ParameterBinding.COMPILE,
+        ),
         Knob(name="k_split", values=(1,), binding=ParameterBinding.COMPILE),
         Knob(name="stages", values=STAGE_CHOICES, binding=ParameterBinding.COMPILE),
         Knob(name="window_tiles", values=None, binding=ParameterBinding.COMPILE),
@@ -199,7 +207,9 @@ SEGMENT_TUNING = TuningContract(
 )
 
 
-def _materialize_segment_layout(caps: _impl.Caps, config: KdaPrefillConfig) -> _impl._Layout:
+def _materialize_segment_layout(
+    caps: _impl.Caps, config: KdaPrefillConfig
+) -> _impl._Layout:
     max_seq_tiles = -(-caps.max_tokens // CHUNK_TOKENS)
     return materialize_layout(
         caps,
@@ -316,7 +326,9 @@ class _SegmentState:
             binding.initial_state_indices.dtype,
         )
         if actual != self.parameter_dtypes:
-            raise ValueError("KDA segment parameter/index dtypes differ from preparation")
+            raise ValueError(
+                "KDA segment parameter/index dtypes differ from preparation"
+            )
         return binding
 
     def summarize(
@@ -331,11 +343,17 @@ class _SegmentState:
         scale: float | None,
         eps: float,
     ) -> None:
-        lower_bound_v, scale_v, eps_v = _impl._check_run_scalars(lower_bound, scale, eps)
+        lower_bound_v, scale_v, eps_v = _impl._check_run_scalars(
+            lower_bound, scale, eps
+        )
         prologue, prepare, transfer_prog, local_prog, _ = self.programs
         ckpt_idx = inputs["checkpoint_state_indices"]
         ckpt_off = inputs["checkpoint_offsets"]
-        base = {k: v for k, v in inputs.items() if k not in ("checkpoint_state_indices", "checkpoint_offsets")}
+        base = {
+            k: v
+            for k, v in inputs.items()
+            if k not in ("checkpoint_state_indices", "checkpoint_offsets")
+        }
         transfer_binding = self._make_binding(
             layout=self.full_layout,
             plan=plan,
@@ -402,7 +420,11 @@ class _SegmentState:
         _, _, _, _, correct_prog = self.programs
         ckpt_idx = inputs["checkpoint_state_indices"]
         ckpt_off = inputs["checkpoint_offsets"]
-        base = {k: v for k, v in inputs.items() if k not in ("checkpoint_state_indices", "checkpoint_offsets")}
+        base = {
+            k: v
+            for k, v in inputs.items()
+            if k not in ("checkpoint_state_indices", "checkpoint_offsets")
+        }
         output_binding = self._make_binding(
             layout=self.full_layout,
             plan=plan,

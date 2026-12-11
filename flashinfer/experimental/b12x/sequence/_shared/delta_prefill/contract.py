@@ -359,9 +359,7 @@ def bind_tensors(
 
     storage = scratch_tensor(scratch, plan.scratch_specs(), owner=caps.op_name)
     ring = (
-        tiles
-        if plan.linear_workspace
-        else plan.workspace_windows * plan.window_tiles
+        tiles if plan.linear_workspace else plan.workspace_windows * plan.window_tiles
     )
     views = {
         "band_base": _record_view(

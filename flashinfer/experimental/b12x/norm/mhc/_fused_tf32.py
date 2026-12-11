@@ -4907,9 +4907,7 @@ def partial(
     resolved_pdl = (
         False
         if (_prepared is not None and use_pdl is None)
-        else (
-            _fused_pdl_enabled(residual.device) if use_pdl is None else bool(use_pdl)
-        )
+        else (_fused_pdl_enabled(residual.device) if use_pdl is None else bool(use_pdl))
     )
     # Unused tensors in pre_only or non-lagged modes are bound to valid
     # same-dtype placeholders and guarded by const_expr so they are never read.
@@ -5006,9 +5004,7 @@ def finalize(
     resolved_pdl = (
         False
         if (_prepared is not None and use_pdl is None)
-        else (
-            _fused_pdl_enabled(residual.device) if use_pdl is None else bool(use_pdl)
-        )
+        else (_fused_pdl_enabled(residual.device) if use_pdl is None else bool(use_pdl))
     )
     operands = dict(
         residual=residual,
@@ -5266,9 +5262,7 @@ def finalize_mxfp8(
     resolved_pdl = (
         False
         if (_prepared is not None and use_pdl is None)
-        else (
-            _fused_pdl_enabled(residual.device) if use_pdl is None else bool(use_pdl)
-        )
+        else (_fused_pdl_enabled(residual.device) if use_pdl is None else bool(use_pdl))
     )
     if packed_out is not None:
         if (

@@ -1144,7 +1144,6 @@ def test_sm121_small_and_medium_n_decode_defaults():
                 assert off_choices == {default}
 
 
-
 @pytest.mark.parametrize("k,n", [(1536, 8192), (4096, 12288), (4096, 12448)])
 @pytest.mark.parametrize("rows", [4, 5, 8, 16])
 def test_small_m_l2_resident_projections_exclude_hot_l2_torch(k, n, rows):

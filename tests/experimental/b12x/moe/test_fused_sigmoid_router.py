@@ -82,7 +82,11 @@ def test_fused_sigmoid_router_options_and_tie_breaking(has_bias, renormalize):
     # and -0.0 / +0.0 canonicalization.
     x = torch.zeros((rows, hidden), dtype=torch.bfloat16, device=device)
     w = torch.zeros((experts, hidden), dtype=torch.bfloat16, device=device)
-    bias = torch.zeros((experts,), dtype=torch.float32, device=device) if has_bias else None
+    bias = (
+        torch.zeros((experts,), dtype=torch.float32, device=device)
+        if has_bias
+        else None
+    )
 
     ref_logits = torch.zeros((rows, experts), dtype=torch.float32, device=device)
     ref_sel = torch.empty((rows, top_k), dtype=torch.float32, device=device)
@@ -121,7 +125,9 @@ def test_fused_sigmoid_router_options_and_tie_breaking(has_bias, renormalize):
     runner(x, w, bias, logits, scratch, flags, sel, ids, wts)
     torch.cuda.synchronize()
 
-    expected_ties = torch.arange(experts - 1, experts - 1 - top_k, -1, dtype=torch.int32, device=device)
+    expected_ties = torch.arange(
+        experts - 1, experts - 1 - top_k, -1, dtype=torch.int32, device=device
+    )
     assert torch.equal(ids, ref_ids)
     assert torch.equal(ids[0], expected_ties)
     torch.testing.assert_close(wts, ref_wts, rtol=1e-5, atol=1e-5)
@@ -208,7 +214,9 @@ def test_fused_sigmoid_router_nan_mixed_and_all_nan_matches_route_topk(renormali
     ref_wts = torch.empty_like(wts)
 
     # Case 1: all-NaN correction bias -> every slot unfilled (-1, NaN logit, 0 weight).
-    all_nan_bias = torch.full((experts,), float("nan"), dtype=torch.float32, device=device)
+    all_nan_bias = torch.full(
+        (experts,), float("nan"), dtype=torch.float32, device=device
+    )
     ref_logits = torch.zeros((rows, experts), dtype=torch.float32, device=device)
     route_topk(
         ref_logits,
@@ -230,7 +238,9 @@ def test_fused_sigmoid_router_nan_mixed_and_all_nan_matches_route_topk(renormali
     assert (flags == 0).all().item()
 
     # Case 2: mixed NaN bias -> only 3 experts eligible, remaining 5 slots unfilled.
-    mixed_bias = torch.full((experts,), float("nan"), dtype=torch.float32, device=device)
+    mixed_bias = torch.full(
+        (experts,), float("nan"), dtype=torch.float32, device=device
+    )
     mixed_bias[5] = 0.25
     mixed_bias[100] = 0.75
     mixed_bias[250] = -0.10

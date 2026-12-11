@@ -74,6 +74,7 @@ def _ld_global_cs_v4_u32_unordered(addr: Int64, *, loc=None, ip=None):
         Uint32(llvm.extractvalue(T.i32(), res, [3], loc=loc, ip=ip)),
     )
 
+
 TC_DEFAULT_MAX_ROWS = 64
 TC_MAX_ROWS = TC_DEFAULT_MAX_ROWS
 _TC_HARD_MAX_ROWS = 64
