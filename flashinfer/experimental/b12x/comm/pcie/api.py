@@ -72,6 +72,10 @@ from ._row_reductions import (
     supports_island_fused_rows,
 )
 from ._twoshot_preparation import prepared_call as twoshot_prepared_call
+from ._skip_rank import (
+    query_local_pcie_link_width,
+    resolve_pcie_skip_rank,
+)
 from b12x.preparation import Plan
 
 
@@ -151,5 +155,7 @@ __all__ = [
     "run_island_resnorm7168",
     "supports_island_fused_rows",
     "twoshot_prepared_call",
+    "query_local_pcie_link_width",
+    "resolve_pcie_skip_rank",
     "is_supported",
 ]

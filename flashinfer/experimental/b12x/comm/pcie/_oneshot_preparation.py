@@ -262,7 +262,7 @@ def _plain_launcher_metadata(backend, native, inp, *, has_live_rows=False):
         graph_channel=False,
         has_live_rows=has_live_rows,
     )
-    return {
+    metadata = {
         "dtype": _dtype_name(inp.dtype),
         "transport": graph.transport,
         "threads": graph.threads,
@@ -276,6 +276,10 @@ def _plain_launcher_metadata(backend, native, inp, *, has_live_rows=False):
         "remote_push_region_packs": graph.remote_push_region_packs,
         "payload_ready_region_packs": graph.payload_ready_region_packs,
     }
+    skip_rank = int(getattr(graph, "skip_rank", -1))
+    if graph.transport == "remote_push_rsag" and skip_rank >= 0:
+        metadata["skip_rank"] = skip_rank
+    return metadata
 
 
 def query_from_metadata(
@@ -607,6 +611,8 @@ def compile_oneshot_surface(query_payload, ordinal):
         if query.surface in _PLAIN_SURFACES:
             from ._oneshot_cute import get_oneshot_launcher
 
+            skip_rank = int(call.get("skip_rank", -1))
+            skip_kwargs = {"skip_rank": skip_rank} if skip_rank >= 0 else {}
             return {
                 variant: get_oneshot_launcher(
                     call["dtype"],
@@ -620,6 +626,7 @@ def compile_oneshot_surface(query_payload, ordinal):
                     call["device_index"],
                     has_addend=bool(call.get("has_addend", False)),
                     has_live_rows=bool(call.get("has_live_rows", False)),
+                    **skip_kwargs,
                 )
                 for variant in variants
             }

@@ -33,6 +33,7 @@ from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
 from b12x._lib.utils.pointers import make_ptr
 
 from ._dcp_cute_common import _fence_acq_rel_sys, _fence_acquire_sys
+from ._skip_rank import validate_skip_rank
 from ._cute_intrinsics import (
     add_bf16x2,
     add_rn_f32,
@@ -370,6 +371,7 @@ class _OneshotLaunch(_PackedMath):
         has_addend: bool = False,
         wait_nanosleep_ns: int = _DEFAULT_WAIT_NANOSLEEP_NS,
         use_pdl: bool = True,
+        skip_rank: int = -1,
     ) -> None:
         super().__init__(dtype_name, wait_nanosleep_ns=wait_nanosleep_ns)
         if transport not in (
@@ -433,6 +435,12 @@ class _OneshotLaunch(_PackedMath):
                 raise ValueError(
                     "Payload-ready push requires staged BF16 input on a supported rank group"
                 )
+        resolved_skip_rank = validate_skip_rank(
+            skip_rank,
+            int(world_size),
+            min_world_size=4,
+            label="oneshot skip_rank",
+        )
         self._world_size = int(world_size)
         self._rank = int(rank)
         self._stage_input = bool(stage_input)
@@ -441,6 +449,7 @@ class _OneshotLaunch(_PackedMath):
         self._transport = transport
         self._threads = int(threads)
         self._has_addend = bool(has_addend)
+        self._skip_rank = resolved_skip_rank if transport == "remote_push_rsag" else -1
         self._pdl = bool(use_pdl) and transport in (
             "pull",
             "remote_push_full",
@@ -512,6 +521,21 @@ class _OneshotLaunch(_PackedMath):
 
     @cute.jit
     def _pack_owner(self, index: Int32, size_packs: Int32) -> Int32:
+        if cutlass.const_expr(self._skip_rank >= 0):
+            active_ranks = self._world_size - 1
+            part = size_packs // Int32(active_ranks)
+            slot = Int32(active_ranks - 1)
+            if cutlass.const_expr(active_ranks <= 4):
+                slot = Int32(0)
+                for peer in cutlass.range_constexpr(1, active_ranks):
+                    if index >= part * Int32(peer):
+                        slot = Int32(peer)
+            else:
+                if part > Int32(0):
+                    slot = cutlass.min(index // part, Int32(active_ranks - 1))
+            if slot >= Int32(self._skip_rank):
+                slot = slot + Int32(1)
+            return slot
         part = size_packs // Int32(self._world_size)
         if cutlass.const_expr(self._world_size <= 4):
             owner = Int32(0)
@@ -802,8 +826,17 @@ class _OneshotLaunch(_PackedMath):
                 # `slot_pack = (index + rot) % size_packs` keeps all CTAs active
                 # across all remote shards without 3-to-1 PCIe RX incast, and preserves
                 # identical per-thread pack ownership between publish and gather for aliases.
-                part = size_packs // Int32(self._world_size)
-                rot = Int64(self._rank) * Int64(part)
+                if cutlass.const_expr(self._skip_rank >= 0):
+                    part = size_packs // Int32(self._world_size - 1)
+                    if cutlass.const_expr(self._rank == self._skip_rank):
+                        rot = Int64(0)
+                    elif cutlass.const_expr(self._rank < self._skip_rank):
+                        rot = Int64(self._rank) * Int64(part)
+                    else:
+                        rot = Int64(self._rank - 1) * Int64(part)
+                else:
+                    part = size_packs // Int32(self._world_size)
+                    rot = Int64(self._rank) * Int64(part)
                 size64 = Int64(size_packs)
                 publish_index = index
                 while publish_index < size_packs:
@@ -824,46 +857,49 @@ class _OneshotLaunch(_PackedMath):
                         self._publish_bf16_words(address, words)
                     publish_index += stride
 
-                reduce_index = index
-                while reduce_index < size_packs:
-                    owner = self._pack_owner(reduce_index, size_packs)
-                    if owner == Int32(self._rank):
-                        self_words = self._load_pack(
-                            input_base, addend_base, Int64(reduce_index) * Int64(16)
-                        )
-                        accumulator = cute.make_rmem_tensor((8,), Float32)
-                        self._receive_bf16_remote_sum(
-                            local_base,
-                            plain_capacity_packs,
-                            Int64(reduce_index),
-                            self_words,
-                            accumulator,
-                        )
-                        result = cute.make_rmem_tensor((4,), Uint32)
-                        for word in cutlass.range_constexpr(4):
-                            result[word] = pack_f32x2_to_bf16x2(
-                                accumulator[word * 2], accumulator[word * 2 + 1]
+                if cutlass.const_expr(self._rank != self._skip_rank):
+                    reduce_index = index
+                    while reduce_index < size_packs:
+                        owner = self._pack_owner(reduce_index, size_packs)
+                        if owner == Int32(self._rank):
+                            self_words = self._load_pack(
+                                input_base, addend_base, Int64(reduce_index) * Int64(16)
                             )
-                        st_global_v4_u32(
-                            output_base + Int64(reduce_index) * Int64(16),
-                            result[0],
-                            result[1],
-                            result[2],
-                            result[3],
-                        )
-                        for peer_index in cutlass.range_constexpr(1, self._world_size):
-                            target = (self._rank + peer_index) % self._world_size
-                            destination = (
-                                Int64(slot_table[target])
-                                + plain_region_packs * Int64(16)
-                                + (
-                                    Int64(self._rank) * plain_capacity_packs
-                                    + Int64(reduce_index)
+                            accumulator = cute.make_rmem_tensor((8,), Float32)
+                            self._receive_bf16_remote_sum(
+                                local_base,
+                                plain_capacity_packs,
+                                Int64(reduce_index),
+                                self_words,
+                                accumulator,
+                            )
+                            result = cute.make_rmem_tensor((4,), Uint32)
+                            for word in cutlass.range_constexpr(4):
+                                result[word] = pack_f32x2_to_bf16x2(
+                                    accumulator[word * 2], accumulator[word * 2 + 1]
                                 )
-                                * Int64(16)
+                            st_global_v4_u32(
+                                output_base + Int64(reduce_index) * Int64(16),
+                                result[0],
+                                result[1],
+                                result[2],
+                                result[3],
                             )
-                            self._publish_bf16_words(destination, result)
-                    reduce_index += stride
+                            for peer_index in cutlass.range_constexpr(
+                                1, self._world_size
+                            ):
+                                target = (self._rank + peer_index) % self._world_size
+                                destination = (
+                                    Int64(slot_table[target])
+                                    + plain_region_packs * Int64(16)
+                                    + (
+                                        Int64(self._rank) * plain_capacity_packs
+                                        + Int64(reduce_index)
+                                    )
+                                    * Int64(16)
+                                )
+                                self._publish_bf16_words(destination, result)
+                        reduce_index += stride
 
                 # Input publication and gather use the same rotated pack mapping for aliases.
                 while index < size_packs:
@@ -2345,8 +2381,17 @@ class _TrimmedOneshotLaunch(_OneshotLaunch):
                 if cutlass.const_expr(self._pdl):
                     cute.arch.griddepcontrol_launch_dependents()
             else:
-                part = active_packs // Int32(self._world_size)
-                rot = Int64(self._rank) * Int64(part)
+                if cutlass.const_expr(self._skip_rank >= 0):
+                    part = active_packs // Int32(self._world_size - 1)
+                    if cutlass.const_expr(self._rank == self._skip_rank):
+                        rot = Int64(0)
+                    elif cutlass.const_expr(self._rank < self._skip_rank):
+                        rot = Int64(self._rank) * Int64(part)
+                    else:
+                        rot = Int64(self._rank - 1) * Int64(part)
+                else:
+                    part = active_packs // Int32(self._world_size)
+                    rot = Int64(self._rank) * Int64(part)
                 size64 = active_packs64
                 publish_index = index
                 while publish_index < active_packs:
@@ -2367,46 +2412,49 @@ class _TrimmedOneshotLaunch(_OneshotLaunch):
                         self._publish_bf16_words(address, words)
                     publish_index += stride
 
-                reduce_index = index
-                while reduce_index < active_packs:
-                    owner = self._pack_owner(reduce_index, active_packs)
-                    if owner == Int32(self._rank):
-                        self_words = self._load_pack(
-                            input_base, addend_base, Int64(reduce_index) * Int64(16)
-                        )
-                        accumulator = cute.make_rmem_tensor((8,), Float32)
-                        self._receive_bf16_remote_sum(
-                            local_base,
-                            plain_capacity_packs,
-                            Int64(reduce_index),
-                            self_words,
-                            accumulator,
-                        )
-                        result = cute.make_rmem_tensor((4,), Uint32)
-                        for word in cutlass.range_constexpr(4):
-                            result[word] = pack_f32x2_to_bf16x2(
-                                accumulator[word * 2], accumulator[word * 2 + 1]
+                if cutlass.const_expr(self._rank != self._skip_rank):
+                    reduce_index = index
+                    while reduce_index < active_packs:
+                        owner = self._pack_owner(reduce_index, active_packs)
+                        if owner == Int32(self._rank):
+                            self_words = self._load_pack(
+                                input_base, addend_base, Int64(reduce_index) * Int64(16)
                             )
-                        st_global_v4_u32(
-                            output_base + Int64(reduce_index) * Int64(16),
-                            result[0],
-                            result[1],
-                            result[2],
-                            result[3],
-                        )
-                        for peer_index in cutlass.range_constexpr(1, self._world_size):
-                            target = (self._rank + peer_index) % self._world_size
-                            destination = (
-                                Int64(slot_table[target])
-                                + plain_region_packs * Int64(16)
-                                + (
-                                    Int64(self._rank) * plain_capacity_packs
-                                    + Int64(reduce_index)
+                            accumulator = cute.make_rmem_tensor((8,), Float32)
+                            self._receive_bf16_remote_sum(
+                                local_base,
+                                plain_capacity_packs,
+                                Int64(reduce_index),
+                                self_words,
+                                accumulator,
+                            )
+                            result = cute.make_rmem_tensor((4,), Uint32)
+                            for word in cutlass.range_constexpr(4):
+                                result[word] = pack_f32x2_to_bf16x2(
+                                    accumulator[word * 2], accumulator[word * 2 + 1]
                                 )
-                                * Int64(16)
+                            st_global_v4_u32(
+                                output_base + Int64(reduce_index) * Int64(16),
+                                result[0],
+                                result[1],
+                                result[2],
+                                result[3],
                             )
-                            self._publish_bf16_words(destination, result)
-                    reduce_index += stride
+                            for peer_index in cutlass.range_constexpr(
+                                1, self._world_size
+                            ):
+                                target = (self._rank + peer_index) % self._world_size
+                                destination = (
+                                    Int64(slot_table[target])
+                                    + plain_region_packs * Int64(16)
+                                    + (
+                                        Int64(self._rank) * plain_capacity_packs
+                                        + Int64(reduce_index)
+                                    )
+                                    * Int64(16)
+                                )
+                                self._publish_bf16_words(destination, result)
+                        reduce_index += stride
 
                 while index < active_packs:
                     slot_pack = Int64(index) + rot
@@ -4036,6 +4084,16 @@ def _dummy(dtype, alignment: int):
     return make_ptr(dtype, 16, cute.AddressSpace.gmem, assumed_align=alignment)
 
 
+def _validate_oneshot_skip_rank(skip_rank: int, world_size: int, transport: str) -> int:
+    resolved = validate_skip_rank(
+        skip_rank,
+        int(world_size),
+        min_world_size=4,
+        label="oneshot skip_rank",
+    )
+    return resolved if transport == "remote_push_rsag" else -1
+
+
 def _oneshot_process_key(
     dtype_name: str,
     world_size: int,
@@ -4049,9 +4107,13 @@ def _oneshot_process_key(
     has_addend: bool = False,
     wait_nanosleep_ns: int = _DEFAULT_WAIT_NANOSLEEP_NS,
     use_pdl: bool = True,
+    skip_rank: int = -1,
 ) -> tuple[object, ...]:
     resolved_nanosleep_ns = _validate_wait_nanosleep_ns(wait_nanosleep_ns)
     resolved_pdl = bool(use_pdl) and transport in _ONESHOT_PDL_TRANSPORTS
+    resolved_skip_rank = _validate_oneshot_skip_rank(
+        skip_rank, int(world_size), transport
+    )
     return (
         str(dtype_name),
         int(world_size),
@@ -4065,6 +4127,7 @@ def _oneshot_process_key(
         bool(has_addend),
         resolved_nanosleep_ns,
         bool(resolved_pdl),
+        resolved_skip_rank,
     )
 
 
@@ -4082,6 +4145,7 @@ def is_oneshot_launcher_prepared(
     wait_nanosleep_ns: int = _DEFAULT_WAIT_NANOSLEEP_NS,
     use_pdl: bool = True,
     has_live_rows: bool = False,
+    skip_rank: int = -1,
 ) -> bool:
     """Return whether this exact process-local launcher is already loaded."""
 
@@ -4098,6 +4162,7 @@ def is_oneshot_launcher_prepared(
         has_addend=has_addend,
         wait_nanosleep_ns=wait_nanosleep_ns,
         use_pdl=use_pdl,
+        skip_rank=skip_rank,
     )
     if has_live_rows:
         return key in _PREPARED_TRIMMED_ONESHOT_LAUNCHERS
@@ -4118,10 +4183,14 @@ def _get_oneshot_launcher_cached(
     has_addend: bool,
     wait_nanosleep_ns: int,
     use_pdl: bool,
+    skip_rank: int,
 ) -> Callable[..., None]:
     has_addend = bool(has_addend)
     resolved_nanosleep_ns = _validate_wait_nanosleep_ns(wait_nanosleep_ns)
     use_pdl = bool(use_pdl)
+    resolved_skip_rank = _validate_oneshot_skip_rank(
+        skip_rank, int(world_size), transport
+    )
     process_key = _oneshot_process_key(
         dtype_name,
         world_size,
@@ -4135,6 +4204,7 @@ def _get_oneshot_launcher_cached(
         has_addend=has_addend,
         wait_nanosleep_ns=resolved_nanosleep_ns,
         use_pdl=use_pdl,
+        skip_rank=resolved_skip_rank,
     )
     del device_index  # Retained in the launcher and preparation keys.
     slot_bias = int(slot_bias) & 1 if device_slot_selection else 0
@@ -4150,6 +4220,7 @@ def _get_oneshot_launcher_cached(
         has_addend=has_addend,
         wait_nanosleep_ns=resolved_nanosleep_ns,
         use_pdl=use_pdl,
+        skip_rank=resolved_skip_rank,
     )
     cache_key: tuple[object, ...] = (
         dtype_name,
@@ -4163,6 +4234,7 @@ def _get_oneshot_launcher_cached(
         ("pdl", "wait_launch_v3") if launch._pdl else ("pdl", False),
         ("has_addend", has_addend),
         ("nanosleep_ns", resolved_nanosleep_ns),
+        ("skip_rank", resolved_skip_rank),
     )
     raise_if_kernel_resolution_frozen(
         "cute.compile", target=launch, cache_key=cache_key
@@ -4183,7 +4255,7 @@ def _get_oneshot_launcher_cached(
         1,
         1,
         current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key("comm.pcie.oneshot", 12, cache_key),
+        compile_spec=KernelCompileSpec.from_key("comm.pcie.oneshot", 13, cache_key),
     )
 
     def run(
@@ -4288,10 +4360,14 @@ def _get_trimmed_oneshot_launcher_cached(
     has_addend: bool,
     wait_nanosleep_ns: int,
     use_pdl: bool,
+    skip_rank: int,
 ) -> Callable[..., None]:
     has_addend = bool(has_addend)
     resolved_nanosleep_ns = _validate_wait_nanosleep_ns(wait_nanosleep_ns)
     use_pdl = bool(use_pdl)
+    resolved_skip_rank = _validate_oneshot_skip_rank(
+        skip_rank, int(world_size), transport
+    )
     process_key = _oneshot_process_key(
         dtype_name,
         world_size,
@@ -4305,6 +4381,7 @@ def _get_trimmed_oneshot_launcher_cached(
         has_addend=has_addend,
         wait_nanosleep_ns=resolved_nanosleep_ns,
         use_pdl=use_pdl,
+        skip_rank=resolved_skip_rank,
     )
     del device_index  # Retained in the launcher and preparation keys.
     slot_bias = int(slot_bias) & 1 if device_slot_selection else 0
@@ -4320,6 +4397,7 @@ def _get_trimmed_oneshot_launcher_cached(
         has_addend=has_addend,
         wait_nanosleep_ns=resolved_nanosleep_ns,
         use_pdl=use_pdl,
+        skip_rank=resolved_skip_rank,
     )
     cache_key: tuple[object, ...] = (
         dtype_name,
@@ -4333,6 +4411,7 @@ def _get_trimmed_oneshot_launcher_cached(
         ("pdl", "wait_launch_v3") if launch._pdl else ("pdl", False),
         ("has_addend", has_addend),
         ("nanosleep_ns", resolved_nanosleep_ns),
+        ("skip_rank", resolved_skip_rank),
     )
     raise_if_kernel_resolution_frozen(
         "cute.compile", target=launch, cache_key=cache_key
@@ -4356,7 +4435,7 @@ def _get_trimmed_oneshot_launcher_cached(
         1,
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "comm.pcie.oneshot_trimmed", 1, cache_key
+            "comm.pcie.oneshot_trimmed", 2, cache_key
         ),
     )
 
@@ -4472,9 +4551,13 @@ def get_oneshot_launcher(
     wait_nanosleep_ns: int = _DEFAULT_WAIT_NANOSLEEP_NS,
     has_live_rows: bool = False,
     use_pdl: bool = True,
+    skip_rank: int = -1,
 ) -> Callable[..., None]:
     resolved_nanosleep_ns = _validate_wait_nanosleep_ns(wait_nanosleep_ns)
     resolved_pdl = bool(use_pdl) and transport in _ONESHOT_PDL_TRANSPORTS
+    resolved_skip_rank = _validate_oneshot_skip_rank(
+        skip_rank, int(world_size), transport
+    )
     if has_live_rows:
         return _get_trimmed_oneshot_launcher_cached(
             dtype_name,
@@ -4489,6 +4572,7 @@ def get_oneshot_launcher(
             bool(has_addend),
             resolved_nanosleep_ns,
             resolved_pdl,
+            resolved_skip_rank,
         )
     return _get_oneshot_launcher_cached(
         dtype_name,
@@ -4503,6 +4587,7 @@ def get_oneshot_launcher(
         bool(has_addend),
         resolved_nanosleep_ns,
         resolved_pdl,
+        resolved_skip_rank,
     )
 
 
@@ -4520,9 +4605,13 @@ def _get_oneshot_launcher_uncached(
     wait_nanosleep_ns: int = _DEFAULT_WAIT_NANOSLEEP_NS,
     has_live_rows: bool = False,
     use_pdl: bool = True,
+    skip_rank: int = -1,
 ) -> Callable[..., None]:
     resolved_nanosleep_ns = _validate_wait_nanosleep_ns(wait_nanosleep_ns)
     resolved_pdl = bool(use_pdl) and transport in _ONESHOT_PDL_TRANSPORTS
+    resolved_skip_rank = _validate_oneshot_skip_rank(
+        skip_rank, int(world_size), transport
+    )
     if has_live_rows:
         return _get_trimmed_oneshot_launcher_cached.__wrapped__(
             dtype_name,
@@ -4537,6 +4626,7 @@ def _get_oneshot_launcher_uncached(
             bool(has_addend),
             resolved_nanosleep_ns,
             resolved_pdl,
+            resolved_skip_rank,
         )
     return _get_oneshot_launcher_cached.__wrapped__(
         dtype_name,
@@ -4551,6 +4641,7 @@ def _get_oneshot_launcher_uncached(
         bool(has_addend),
         resolved_nanosleep_ns,
         resolved_pdl,
+        resolved_skip_rank,
     )
 
 

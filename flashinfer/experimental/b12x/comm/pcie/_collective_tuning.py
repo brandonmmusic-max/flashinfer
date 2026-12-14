@@ -17,6 +17,7 @@ from b12x.preparation import (
 )
 from b12x.preparation._efficiency import capture_autotune_effort
 
+from ._skip_rank import pull_shard_divisor
 from ._tuning import (
     PAIRWISE_THREADS,
     PAIRWISE_BLOCKS,
@@ -286,7 +287,12 @@ def _configs(query, device=None):
             from math import prod
 
             packs = prod(call["shape"]) // 8
-            shard = -(-packs // query.world_size)
+            divisor = pull_shard_divisor(
+                query.world_size,
+                int(call.get("skip_rank", -1)),
+                transport=str(call.get("transport", "")),
+            )
+            shard = -(-packs // divisor)
             for count_threads in (32, 64, 128, 256, 512):
                 for count in dict.fromkeys(
                     (
@@ -511,8 +517,14 @@ def _equivalence_key(query, device, config):
     if config.implementation in TWOSHOT_ALTERNATIVES:
         from math import prod
 
-        packs = prod(query.alternatives[config.implementation]["call"]["shape"]) // 8
-        shard = -(-packs // query.world_size)
+        alt_call = query.alternatives[config.implementation]["call"]
+        packs = prod(alt_call["shape"]) // 8
+        divisor = pull_shard_divisor(
+            query.world_size,
+            int(alt_call.get("skip_rank", -1)),
+            transport=str(alt_call.get("transport", "")),
+        )
+        shard = -(-packs // divisor)
         return (
             config.implementation,
             config.threads,
@@ -641,6 +653,8 @@ def _bucket(query):
             alternatives[name]["payload_ready_max_blocks"] = int(
                 setup["payload_ready_max_blocks"]
             )
+        if int(call.get("skip_rank", -1)) >= 0:
+            alternatives[name]["skip_rank"] = int(call["skip_rank"])
     if len(sizes) != 1:
         raise ValueError("collective alternatives disagree on payload size")
     size = sizes.pop()
@@ -849,8 +863,14 @@ def oneshot_alternatives(query, runtime):
         # The payload-ready fused specialization uses an isolated incoming region.
         if selected == "stage_bf16_sentinel":
             modes += ["stage_bf16_sentinel"]
+    runtime_skip_rank = int(getattr(runtime, "skip_rank", -1))
     for mode in modes:
         call = {**query.call, field: mode}
+        if field == "transport":
+            if mode == "remote_push_rsag" and runtime_skip_rank >= 0:
+                call["skip_rank"] = runtime_skip_rank
+            else:
+                call.pop("skip_rank", None)
         if field == "transport" and mode == "pull":
             call.update(threads=call["eager_threads"], blocks=call["eager_blocks"])
         if field == "transport" and mode in ("tp2_remote_push", "remote_push_ll"):

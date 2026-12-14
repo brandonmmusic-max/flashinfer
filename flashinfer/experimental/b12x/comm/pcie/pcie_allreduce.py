@@ -177,6 +177,7 @@ class PCIeAllReduce:
         self.rank = runtime.rank
         self.world_size = runtime.world_size
         self.device = runtime.device
+        self.skip_rank = int(getattr(runtime, "skip_rank", -1))
 
     @classmethod
     def from_exchange_group(

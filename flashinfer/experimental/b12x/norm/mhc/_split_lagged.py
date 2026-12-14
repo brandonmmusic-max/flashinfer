@@ -77,6 +77,7 @@ from b12x.comm.pcie._oneshot_cute import (
     _LAMPORT_GRAPH_EPOCH_OFFSET,
     _MAX_RANKS,
 )
+from b12x.comm.pcie._skip_rank import validate_skip_rank
 
 from ._fused_tf32 import _pack_bf16_pair
 from ._kernels import (
@@ -3350,6 +3351,7 @@ class ClusterMhcAllReducePostYNorm:
         early_release_dependents: bool = False,
         use_pdl: bool = True,
         transport: str = "oneshot",
+        skip_rank: int = -1,
     ):
         self.hidden = int(hidden)
         self.world_size = int(world_size)
@@ -3395,6 +3397,10 @@ class ClusterMhcAllReducePostYNorm:
         self.release_dependents = bool(release_dependents)
         self.early_release_dependents = bool(early_release_dependents)
         self.use_pdl = bool(use_pdl)
+        validated_skip_rank = validate_skip_rank(
+            skip_rank, self.world_size, label="PCIe skip_rank"
+        )
+        self.skip_rank = validated_skip_rank if self.transport == "rsag" else -1
 
     @cute.jit
     def __call__(
@@ -3726,16 +3732,34 @@ class ClusterMhcAllReducePostYNorm:
                 # 2-hop Lamport reduce-scatter + all-gather with warp-uniform rotated owners.
                 # Every 32-thread warp owns one uniform peer rank, ensuring coalesced 512B
                 # PCIe TLP bursts and zero warp divergence between owner and non-owner warps.
-                owner = (
-                    Int32(row) + Int32(c_rank) * Int32(self.num_warps) + Int32(warp)
-                ) % Int32(self.world_size)
+                if const_expr(self.skip_rank >= 0):
+                    owner_slot = (
+                        Int32(row) + Int32(c_rank) * Int32(self.num_warps) + Int32(warp)
+                    ) % Int32(self.world_size - 1)
+                    owner = owner_slot
+                    if owner_slot >= Int32(self.skip_rank):
+                        owner = owner_slot + Int32(1)
+                else:
+                    owner = (
+                        Int32(row) + Int32(c_rank) * Int32(self.num_warps) + Int32(warp)
+                    ) % Int32(self.world_size)
                 local_base = Int64(slot_table[self.rank]) + region_bytes
 
-                if owner != Int32(self.rank):
-                    dst_addr = Int64(slot_table[owner]) + region_bytes + self_shard_off
-                    st_relaxed_sys_global_v4_u32(
-                        dst_addr, self_enc0, self_enc1, self_enc2, self_enc3
+                if const_expr(self.rank == self.skip_rank):
+                    hop1_dst_addr = (
+                        Int64(slot_table[owner]) + region_bytes + self_shard_off
                     )
+                    st_relaxed_sys_global_v4_u32(
+                        hop1_dst_addr, self_enc0, self_enc1, self_enc2, self_enc3
+                    )
+                else:
+                    if owner != Int32(self.rank):
+                        hop1_dst_addr = (
+                            Int64(slot_table[owner]) + region_bytes + self_shard_off
+                        )
+                        st_relaxed_sys_global_v4_u32(
+                            hop1_dst_addr, self_enc0, self_enc1, self_enc2, self_enc3
+                        )
 
                 # Overlap [M, 4, H] residual stream preload while Hop-1 PCIe TLPs are in flight.
                 rw0 = ld_global_v4_u32(res_base + Int64(0) * row_bytes + boff)
@@ -3748,64 +3772,7 @@ class ClusterMhcAllReducePostYNorm:
                     rw_buf[2, wd] = rw2[wd]
                     rw_buf[3, wd] = rw3[wd]
 
-                if owner == Int32(self.rank):
-                    incoming_words = cute.make_rmem_tensor((self.world_size, 4), Uint32)
-                    incoming_words[self.rank, 0] = self_enc0
-                    incoming_words[self.rank, 1] = self_enc1
-                    incoming_words[self.rank, 2] = self_enc2
-                    incoming_words[self.rank, 3] = self_enc3
-
-                    waiting = cutlass.Boolean(True)
-                    while waiting:
-                        waiting = cutlass.Boolean(False)
-                        for peer_index in cutlass.range_constexpr(1, self.world_size):
-                            peer = (self.rank + peer_index) % self.world_size
-                            addr = local_base + (
-                                Int64(peer) * shard_packs + pack_idx
-                            ) * Int64(16)
-                            words = ld_relaxed_sys_global_v4_u32(addr)
-                            for wd in cutlass.range_constexpr(4):
-                                incoming_words[peer, wd] = words[wd]
-                                waiting = (
-                                    waiting
-                                    | ((words[wd] & Uint32(0xFFFF)) == Uint32(0))
-                                    | ((words[wd] & Uint32(0xFFFF0000)) == Uint32(0))
-                                )
-
-                    for peer_index in cutlass.range_constexpr(1, self.world_size):
-                        peer = (self.rank + peer_index) % self.world_size
-                        addr = local_base + (
-                            Int64(peer) * shard_packs + pack_idx
-                        ) * Int64(16)
-                        st_relaxed_sys_global_v4_u32(
-                            addr, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
-                        )
-
-                    for wd in cutlass.range_constexpr(4):
-                        acc_lo = Float32(0.0)
-                        acc_hi = Float32(0.0)
-                        for peer in cutlass.range_constexpr(self.world_size):
-                            lo, hi = unpack_bf16x2(incoming_words[peer, wd])
-                            if const_expr(peer == 0):
-                                acc_lo = lo
-                                acc_hi = hi
-                            else:
-                                acc_lo = acc_lo + lo
-                                acc_hi = acc_hi + hi
-                        xw[wd] = _encode_bf16_sentinel_word(
-                            pack_f32x2_to_bf16x2(acc_lo, acc_hi)
-                        )
-
-                    # Hop 2 (All-Gather): broadcast reduced sentinel words to every peer.
-                    for peer_index in cutlass.range_constexpr(1, self.world_size):
-                        target = (self.rank + peer_index) % self.world_size
-                        dst_addr = (
-                            Int64(slot_table[target]) + region_bytes + self_shard_off
-                        )
-                        st_relaxed_sys_global_v4_u32(
-                            dst_addr, xw[0], xw[1], xw[2], xw[3]
-                        )
-                else:
+                if const_expr(self.rank == self.skip_rank):
                     # Hop 2 (All-Gather): wait on owner's reduced pack and clear slot.
                     addr = local_base + (Int64(owner) * shard_packs + pack_idx) * Int64(
                         16
@@ -3824,6 +3791,92 @@ class ClusterMhcAllReducePostYNorm:
                     st_relaxed_sys_global_v4_u32(
                         addr, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
                     )
+                else:
+                    if owner == Int32(self.rank):
+                        incoming_words = cute.make_rmem_tensor(
+                            (self.world_size, 4), Uint32
+                        )
+                        incoming_words[self.rank, 0] = self_enc0
+                        incoming_words[self.rank, 1] = self_enc1
+                        incoming_words[self.rank, 2] = self_enc2
+                        incoming_words[self.rank, 3] = self_enc3
+
+                        waiting = cutlass.Boolean(True)
+                        while waiting:
+                            waiting = cutlass.Boolean(False)
+                            for peer_index in cutlass.range_constexpr(
+                                1, self.world_size
+                            ):
+                                peer = (self.rank + peer_index) % self.world_size
+                                addr = local_base + (
+                                    Int64(peer) * shard_packs + pack_idx
+                                ) * Int64(16)
+                                words = ld_relaxed_sys_global_v4_u32(addr)
+                                for wd in cutlass.range_constexpr(4):
+                                    incoming_words[peer, wd] = words[wd]
+                                    waiting = (
+                                        waiting
+                                        | ((words[wd] & Uint32(0xFFFF)) == Uint32(0))
+                                        | (
+                                            (words[wd] & Uint32(0xFFFF0000))
+                                            == Uint32(0)
+                                        )
+                                    )
+
+                        for peer_index in cutlass.range_constexpr(1, self.world_size):
+                            peer = (self.rank + peer_index) % self.world_size
+                            addr = local_base + (
+                                Int64(peer) * shard_packs + pack_idx
+                            ) * Int64(16)
+                            st_relaxed_sys_global_v4_u32(
+                                addr, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                            )
+
+                        for wd in cutlass.range_constexpr(4):
+                            acc_lo = Float32(0.0)
+                            acc_hi = Float32(0.0)
+                            for peer in cutlass.range_constexpr(self.world_size):
+                                lo, hi = unpack_bf16x2(incoming_words[peer, wd])
+                                if const_expr(peer == 0):
+                                    acc_lo = lo
+                                    acc_hi = hi
+                                else:
+                                    acc_lo = acc_lo + lo
+                                    acc_hi = acc_hi + hi
+                            xw[wd] = _encode_bf16_sentinel_word(
+                                pack_f32x2_to_bf16x2(acc_lo, acc_hi)
+                            )
+
+                        # Hop 2 (All-Gather): broadcast reduced sentinel words to every peer.
+                        for peer_index in cutlass.range_constexpr(1, self.world_size):
+                            target = (self.rank + peer_index) % self.world_size
+                            dst_addr = (
+                                Int64(slot_table[target])
+                                + region_bytes
+                                + self_shard_off
+                            )
+                            st_relaxed_sys_global_v4_u32(
+                                dst_addr, xw[0], xw[1], xw[2], xw[3]
+                            )
+                    else:
+                        # Hop 2 (All-Gather): wait on owner's reduced pack and clear slot.
+                        addr = local_base + (
+                            Int64(owner) * shard_packs + pack_idx
+                        ) * Int64(16)
+                        waiting = cutlass.Boolean(True)
+                        while waiting:
+                            words = ld_relaxed_sys_global_v4_u32(addr)
+                            waiting = cutlass.Boolean(False)
+                            for wd in cutlass.range_constexpr(4):
+                                xw[wd] = words[wd]
+                                waiting = (
+                                    waiting
+                                    | ((words[wd] & Uint32(0xFFFF)) == Uint32(0))
+                                    | ((words[wd] & Uint32(0xFFFF0000)) == Uint32(0))
+                                )
+                        st_relaxed_sys_global_v4_u32(
+                            addr, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                        )
 
         # Step C: in-register ClusterMhcPostYNorm (load coefficients after PCIe spin to
         # keep register pressure low and preserve Sinkhorn overlap).
@@ -4065,6 +4118,7 @@ def compile_cluster_allreduce_post_y_norm(
     early_release_dependents: bool = False,
     use_pdl: bool = True,
     transport: str = "auto",
+    skip_rank: int = -1,
 ):
     hidden = int(hidden)
     world_size = int(world_size)
@@ -4078,6 +4132,7 @@ def compile_cluster_allreduce_post_y_norm(
     release_dependents = bool(release_dependents)
     early_release_dependents = bool(early_release_dependents)
     use_pdl = bool(use_pdl)
+    skip_rank = validate_skip_rank(skip_rank, world_size, label="PCIe skip_rank")
     if transport not in ("auto", *_CLUSTER_AR_MHC_TRANSPORTS):
         raise ValueError(
             f"transport must be 'auto' or in {_CLUSTER_AR_MHC_TRANSPORTS}, got {transport!r}"
@@ -4134,6 +4189,7 @@ def compile_cluster_allreduce_post_y_norm(
     max_resident_rows_by_spec: dict[tuple[int, str], int | None] = {}
     with torch.cuda.device(ordinal):
         for cs, resolved_t in specs:
+            eff_skip_rank = skip_rank if resolved_t == "rsag" else -1
             kernel = ClusterMhcAllReducePostYNorm(
                 hidden,
                 world_size,
@@ -4149,6 +4205,7 @@ def compile_cluster_allreduce_post_y_norm(
                 early_release_dependents=early_release_dependents,
                 use_pdl=use_pdl,
                 transport=resolved_t,
+                skip_rank=eff_skip_rank,
             )
             key = (
                 hidden,
@@ -4165,6 +4222,7 @@ def compile_cluster_allreduce_post_y_norm(
                 early_release_dependents,
                 use_pdl,
                 resolved_t,
+                eff_skip_rank,
             )
             compiled = b12x_compile(
                 kernel,
@@ -4174,7 +4232,7 @@ def compile_cluster_allreduce_post_y_norm(
                 Int32(1),
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
-                    "norm.mhc.cluster_allreduce_post_y_norm", 9, key
+                    "norm.mhc.cluster_allreduce_post_y_norm", 10, key
                 ),
             )
             compiled_by_spec[(cs, resolved_t)] = compiled

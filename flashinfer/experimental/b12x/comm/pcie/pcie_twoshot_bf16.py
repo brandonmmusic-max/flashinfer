@@ -27,6 +27,7 @@ from torch.distributed import ProcessGroup
 
 from b12x.preparation.types import Plan, require_prepared
 
+from ._skip_rank import pull_shard_divisor, validate_skip_rank
 from ._tuning import PAIRWISE_BLOCKS
 from ._cuda_ipc import CudaRTLibrary
 from .pcie_oneshot import (
@@ -76,7 +77,13 @@ class _TwoShotBf16Layout:
     slab_bytes: int
 
 
-def _make_layout(max_rows: int, row_elems: int, world_size: int) -> _TwoShotBf16Layout:
+def _make_layout(
+    max_rows: int,
+    row_elems: int,
+    world_size: int,
+    *,
+    skip_rank: int = -1,
+) -> _TwoShotBf16Layout:
     if world_size not in SUPPORTED_WORLD_SIZES:
         raise ValueError(
             f"PCIeTwoShotBF16 supports world sizes {SUPPORTED_WORLD_SIZES}, got {world_size}"
@@ -85,8 +92,15 @@ def _make_layout(max_rows: int, row_elems: int, world_size: int) -> _TwoShotBf16
         raise ValueError("max_rows must be positive")
     if row_elems <= 0 or row_elems % _PACK_ELEMS != 0:
         raise ValueError("row_elems must be a positive multiple of 8")
+    resolved_skip_rank = validate_skip_rank(
+        skip_rank,
+        world_size,
+        min_world_size=3,
+        label="PCIeTwoShotBF16 skip_rank",
+    )
     total_packs = max_rows * (row_elems // _PACK_ELEMS)
-    pack_stride = _align_up((total_packs + world_size - 1) // world_size, 16)
+    active_reducers = pull_shard_divisor(world_size, resolved_skip_rank)
+    pack_stride = _align_up((total_packs + active_reducers - 1) // active_reducers, 16)
     payload_bytes = world_size * pack_stride * 16
     # The pull all-reduce publishes one reduced shard (pack_stride packs) per
     # slot after the staged payload; the push transports leave it unused.
@@ -150,10 +164,12 @@ class PCIeTwoShotBF16:
         slab_bytes: int = 0,
         lazy: bool = False,
         allocated: bool = True,
+        skip_rank: int = -1,
     ) -> "PCIeTwoShotBF16":
         self = object.__new__(cls)
         self.rank = rank
         self.world_size = world_size
+        self.skip_rank = int(skip_rank)
         self.device = _normalize_device(device)
         self.exchange_group = exchange_group
         self._ipc = ipc
@@ -220,6 +236,7 @@ class PCIeTwoShotBF16:
         row_elems: int,
         ipc=None,
         lazy: bool = False,
+        skip_rank: int = -1,
     ) -> "PCIeTwoShotBF16":
         rank = dist.get_rank(group=exchange_group)
         world_size = dist.get_world_size(group=exchange_group)
@@ -238,12 +255,25 @@ class PCIeTwoShotBF16:
                 raise ValueError("max_rows must be positive")
             if normalized_row_elems <= 0 or normalized_row_elems % _PACK_ELEMS != 0:
                 raise ValueError("row_elems must be a positive multiple of 8")
-            return device_obj, normalized_max_rows, normalized_row_elems
+            resolved_skip_rank = validate_skip_rank(
+                skip_rank,
+                world_size,
+                min_world_size=3,
+                label="PCIeTwoShotBF16 skip_rank",
+            )
+            return (
+                device_obj,
+                normalized_max_rows,
+                normalized_row_elems,
+                resolved_skip_rank,
+            )
 
-        device_obj, max_rows, row_elems = _run_collective_preallocation_setup(
-            owner="PCIe twoshot-bf16 argument validation",
-            exchange_group=exchange_group,
-            setup=validate_factory_arguments,
+        device_obj, max_rows, row_elems, resolved_skip_rank = (
+            _run_collective_preallocation_setup(
+                owner="PCIe twoshot-bf16 argument validation",
+                exchange_group=exchange_group,
+                setup=validate_factory_arguments,
+            )
         )
         _require_full_grid_residency(
             owner="PCIe twoshot-bf16",
@@ -255,7 +285,9 @@ class PCIeTwoShotBF16:
         def prepare():
             prepared_ipc = ipc if ipc is not None else CudaRTLibrary()
             prepared_ipc.cudaSetDevice(_cuda_device_index(device_obj))
-            return prepared_ipc, _make_layout(max_rows, row_elems, world_size)
+            return prepared_ipc, _make_layout(
+                max_rows, row_elems, world_size, skip_rank=resolved_skip_rank
+            )
 
         ipc, layout = _run_collective_preallocation_setup(
             owner="PCIe twoshot-bf16",
@@ -265,7 +297,7 @@ class PCIeTwoShotBF16:
         _require_collective_contract(
             owner="PCIe twoshot-bf16 channel layout",
             exchange_group=exchange_group,
-            contract=(int(max_rows), int(row_elems), layout),
+            contract=(int(max_rows), int(row_elems), int(resolved_skip_rank), layout),
         )
         if lazy:
             return cls._from_prepared_factory(
@@ -286,6 +318,7 @@ class PCIeTwoShotBF16:
                 slab_bytes=layout.slab_bytes,
                 lazy=True,
                 allocated=False,
+                skip_rank=resolved_skip_rank,
             )
         shared = PCIeOneshotAllReduce._allocate_shared_buffer(
             exchange_group,
@@ -328,6 +361,7 @@ class PCIeTwoShotBF16:
                 slab_bytes=layout.slab_bytes,
                 lazy=False,
                 allocated=True,
+                skip_rank=resolved_skip_rank,
             )
         except Exception as exc:
             init_error = exc
@@ -432,7 +466,12 @@ class PCIeTwoShotBF16:
         """
         if not self._lazy:
             return None
-        return f"pcie_twoshot_bf16:{self.world_size}:{self.max_rows}:{self.row_elems}"
+        skip_rank = int(getattr(self, "skip_rank", -1))
+        suffix = f":skip{skip_rank}" if skip_rank >= 0 else ""
+        return (
+            f"pcie_twoshot_bf16:{self.world_size}:{self.max_rows}:{self.row_elems}"
+            f"{suffix}"
+        )
 
     def can_release_storage(self) -> bool:
         """True when lazy IPC storage is currently allocated and safe to release."""
@@ -564,13 +603,20 @@ class PCIeTwoShotBF16:
                 _require_disjoint(out, addend, source_name="addend")
         elif addend is not None:
             raise ValueError("two-shot plan does not accept an addend tensor")
+        pull = operation == "all_reduce" and state.query.call["transport"] == "pull"
+        pull_skip_rank = int(state.query.call.get("skip_rank", -1)) if pull else -1
         payload_packs = payload.numel() // _PACK_ELEMS
         if operation == "all_gather":
             shard_packs = payload_packs
             total_packs = payload_packs * self.world_size
         else:
             total_packs = payload_packs
-            shard_packs = (total_packs + self.world_size - 1) // self.world_size
+            divisor = pull_shard_divisor(
+                self.world_size,
+                pull_skip_rank,
+                transport="pull" if pull else "push",
+            )
+            shard_packs = (total_packs + divisor - 1) // divisor
         if (
             int(threads) != state.query.call["threads"]
             or int(block_limit) != state.query.call["block_limit"]
@@ -595,7 +641,6 @@ class PCIeTwoShotBF16:
             self._device_slot_bias = self._slot & 1
             self._device_slot_selection = True
         # Each native launch consumes one slot and one graph epoch.
-        pull = operation == "all_reduce" and state.query.call["transport"] == "pull"
         if pull:
             steps = (("all_reduce", payload, out, has_addend),)
         elif operation == "all_reduce":

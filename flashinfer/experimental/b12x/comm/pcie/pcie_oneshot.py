@@ -1491,6 +1491,7 @@ class _PlainGraphLaunchPlan:
     remote_push_region_packs: int
     payload_ready_region_packs: int
     remote_push_slot_ptrs: tuple[int, int, int, int]
+    skip_rank: int = -1
 
 
 @lru_cache(maxsize=1)
@@ -1549,6 +1550,7 @@ class _CuTeOneshotState:
     eager_slot: int = 0
     device_slot_selection: bool = False
     slot_bias: int = 0
+    skip_rank: int = -1
     plain_graph_plans: dict[tuple[object, ...], _PlainGraphLaunchPlan] = field(
         default_factory=dict
     )
@@ -1848,6 +1850,7 @@ class _CuTeOneshotBackend:
             remote_push_region_packs=state.plain_remote_push_region_packs,
             payload_ready_region_packs=state.plain_payload_ready_region_packs,
             remote_push_slot_ptrs=slot_ptrs,
+            skip_rank=int(getattr(state, "skip_rank", -1)),
         )
 
     @classmethod
@@ -1990,6 +1993,7 @@ class _CuTeOneshotBackend:
         eager_transport, eager_threads, _ = self._plain_launch_config(state, inp)
         from ._oneshot_cute import get_oneshot_launcher
 
+        skip_kwargs = {"skip_rank": plan.skip_rank} if plan.skip_rank >= 0 else {}
         variants = ((False, 0), (True, 0), (True, 1)) if stage_input else ((False, 0),)
         for device_slot_selection, slot_bias in variants:
             get_oneshot_launcher(
@@ -2002,6 +2006,7 @@ class _CuTeOneshotBackend:
                 plan.transport if device_slot_selection else eager_transport,
                 plan.threads if device_slot_selection else eager_threads,
                 plan.device_index,
+                **skip_kwargs,
             )
         state.plain_graph_plans[self._plain_graph_plan_key(inp)] = plan
 
@@ -2114,6 +2119,8 @@ class _CuTeOneshotBackend:
         prospective_slot_bias = (
             state.slot_bias if state.device_slot_selection else state.eager_slot & 1
         )
+        state_skip_rank = int(getattr(state, "skip_rank", -1))
+        skip_kwargs = {"skip_rank": state_skip_rank} if state_skip_rank >= 0 else {}
         if capturing:
             from ._oneshot_cute import is_oneshot_launcher_prepared
 
@@ -2127,6 +2134,7 @@ class _CuTeOneshotBackend:
                 transport,
                 threads,
                 device_index,
+                **skip_kwargs,
             ):
                 raise RuntimeError(
                     "cold PCIe oneshot CUDA graph capture is not allowed; "
@@ -2157,6 +2165,7 @@ class _CuTeOneshotBackend:
                 transport,
                 threads,
                 device_index,
+                **skip_kwargs,
             )
             launcher(
                 table_address,
@@ -2516,6 +2525,13 @@ class PCIeOneshotAllReduce:
                     world_size=self.world_size,
                 )
             )
+            from ._skip_rank import negotiate_pcie_skip_rank
+
+            self.skip_rank = negotiate_pcie_skip_rank(
+                device=self.device,
+                exchange_group=self.exchange_group,
+                world_size=self.world_size,
+            )
 
             def prepare() -> tuple[Optional[CudaRTLibrary], object]:
                 prepared_ipc = self._ipc
@@ -2587,9 +2603,11 @@ class PCIeOneshotAllReduce:
         stream_affine: bool,
         sentinel_supported: bool = False,
         payload_ready_max_blocks: int = ONESHOT_REQUIRED_SMS,
+        skip_rank: int = -1,
     ) -> None:
         self._sentinel_supported = bool(sentinel_supported)
         self._payload_ready_max_blocks = int(payload_ready_max_blocks)
+        self.skip_rank = int(skip_rank)
         self.rank = int(rank)
         self.world_size = int(world_size)
         self.device = device
@@ -2637,6 +2655,10 @@ class PCIeOneshotAllReduce:
             self._ptr = self._ext.init_custom_ar(
                 list(self._signal_ptrs), self.rank_data, self.rank
             )
+            if hasattr(self._ext, "_state"):
+                native_state = self._ext._state(self._ptr)
+                if native_state is not None:
+                    native_state.skip_rank = int(getattr(self, "skip_rank", -1))
             if self._pending_eager_ptrs is not None:
                 self._eager_ptrs = self._pending_eager_ptrs
                 if getattr(
@@ -2799,6 +2821,13 @@ class PCIeOneshotAllReduce:
         sentinel_supported, payload_ready_max_blocks = _payload_ready_capability(
             device=device_obj, exchange_group=exchange_group, world_size=world_size
         )
+        from ._skip_rank import negotiate_pcie_skip_rank
+
+        skip_rank = negotiate_pcie_skip_rank(
+            device=device_obj,
+            exchange_group=exchange_group,
+            world_size=world_size,
+        )
 
         def prepare() -> tuple[CudaRTLibrary, object, int]:
             prepared_ipc = CudaRTLibrary()
@@ -2853,6 +2882,7 @@ class PCIeOneshotAllReduce:
             stream_affine=stream_affine,
             sentinel_supported=sentinel_supported,
             payload_ready_max_blocks=payload_ready_max_blocks,
+            skip_rank=skip_rank,
         )
 
         def abort_native_runtime() -> None:
@@ -4015,6 +4045,7 @@ class PCIeOneshotAllReducePool:
         self._ext = ext_module
         self._signal_bytes = 0
         self._sentinel_supported = False
+        self.skip_rank = -1
         if self._channel_factory is None:
             assert self.exchange_group is not None
             _require_full_grid_residency(
@@ -4031,6 +4062,13 @@ class PCIeOneshotAllReducePool:
                     world_size=self.world_size,
                     max_concurrent_channels=self.max_concurrent_channels,
                 )
+            )
+            from ._skip_rank import negotiate_pcie_skip_rank
+
+            self.skip_rank = negotiate_pcie_skip_rank(
+                device=self.device,
+                exchange_group=self.exchange_group,
+                world_size=self.world_size,
             )
             self._eager_storage_shards = _eager_storage_shards(
                 self.world_size,
@@ -4169,6 +4207,7 @@ class PCIeOneshotAllReducePool:
             payload_ready_max_blocks=getattr(
                 self, "_payload_ready_max_blocks", ONESHOT_REQUIRED_SMS
             ),
+            skip_rank=int(getattr(self, "skip_rank", -1)),
         )
 
         def abort_native_runtime() -> None:

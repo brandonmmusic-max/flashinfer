@@ -99,6 +99,8 @@ META = OpMeta(
         "run_island_resnorm7168",
         "supports_island_fused_rows",
         "twoshot_prepared_call",
+        "query_local_pcie_link_width",
+        "resolve_pcie_skip_rank",
         "is_supported",
     ),
     dtypes=("bf16", "fp32", "fp8_e4m3", "int32", "int64"),
@@ -141,6 +143,8 @@ if TYPE_CHECKING:  # static analysis only; runtime resolution is lazy
         lse_reduce_scatter_reference,
         owner_stage_reference,
         parse_oneshot_max_size,
+        query_local_pcie_link_width,
+        resolve_pcie_skip_rank,
     )
 
 install_lazy_api(globals(), META)

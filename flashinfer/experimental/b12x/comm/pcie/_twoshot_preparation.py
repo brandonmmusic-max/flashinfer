@@ -25,6 +25,7 @@ from b12x.preparation import (
     PreparedCall,
 )
 
+from ._skip_rank import pull_shard_divisor, validate_skip_rank
 from ._tuning import PAIRWISE_THREADS, PAIRWISE_BLOCKS, PcieConfig, PcieQuery, TUNING
 
 
@@ -105,7 +106,16 @@ def _tensor(values: Mapping[str, object], name: str) -> torch.Tensor:
     return value
 
 
-def _validate_geometry(runtime, operation, payload, scale, output=None):
+def _validate_geometry(
+    runtime,
+    operation,
+    payload,
+    scale,
+    output=None,
+    *,
+    transport: str = "push",
+    skip_rank: int = -1,
+):
     if not payload.is_contiguous() or _alignment(payload) < 16:
         raise ValueError("two-shot payload must be contiguous and 16-byte aligned")
     count = payload.numel()
@@ -114,7 +124,8 @@ def _validate_geometry(runtime, operation, payload, scale, output=None):
             raise ValueError("two-shot all-reduce requires complete 16-byte packs")
         if count > int(runtime.max_rows) * int(runtime.row_elems):
             raise ValueError("two-shot payload exceeds runtime capacity")
-        shard_packs = (count // 8 + runtime.world_size - 1) // runtime.world_size
+        divisor = pull_shard_divisor(runtime.world_size, skip_rank, transport=transport)
+        shard_packs = (count // 8 + divisor - 1) // divisor
         output_shape = tuple(payload.shape)
     else:
         if payload.ndim != 2 or payload.shape[1] != runtime.row_elems:
@@ -198,6 +209,16 @@ def query_from_runtime(runtime, *, surface: str, call) -> PcieQuery:
         dtype, scale_dtype = "bfloat16", None
         scale_shape, scale_stride, scale_alignment = None, None, None
     transport = _transport(surface, values.get("transport", "push"))
+    raw_skip_rank = values.get("skip_rank", getattr(runtime, "skip_rank", -1))
+    if transport != "pull" or surface != "PCIeTwoShotBF16.all_reduce":
+        skip_rank = -1
+    else:
+        skip_rank = validate_skip_rank(
+            -1 if raw_skip_rank is None else raw_skip_rank,
+            int(runtime.world_size),
+            min_world_size=3,
+            label="two-shot pull skip_rank",
+        )
     threads = int(values.get("threads", 512))
     block_limit = int(values.get("block_limit", 64))
     if threads <= 0 or threads > 512 or threads % 32:
@@ -212,7 +233,15 @@ def query_from_runtime(runtime, *, surface: str, call) -> PcieQuery:
             raise TypeError("two-shot output must be bfloat16")
         if output.device != runtime.device:
             raise ValueError("two-shot output device differs from runtime")
-    _validate_geometry(runtime, operation, payload, scale, output)
+    _validate_geometry(
+        runtime,
+        operation,
+        payload,
+        scale,
+        output,
+        transport=transport,
+        skip_rank=skip_rank,
+    )
     has_addend = bool(values.get("has_addend", False))
     if has_addend and surface != "PCIeTwoShotBF16.all_reduce":
         raise ValueError(
@@ -243,6 +272,8 @@ def query_from_runtime(runtime, *, surface: str, call) -> PcieQuery:
     }
     if has_addend:
         call_dict["has_addend"] = True
+    if skip_rank >= 0:
+        call_dict["skip_rank"] = skip_rank
     call_metadata = FrozenMapping(call_dict)
     # _OwnedSharedBuffer stores only pointers.  The pointer delta is exactly
     # the aligned signal prefix, followed by both fixed protocol slots.
@@ -278,11 +309,24 @@ def query_from_metadata(
     strides: tuple[int, ...] | None = None,
     alignment: int = 16,
     transport: str = "push",
+    skip_rank: int | None = None,
 ) -> PcieQuery:
     """Declare a BF16 all-reduce from producer metadata without an activation."""
     if surface != "PCIeTwoShotBF16.all_reduce":
         raise ValueError(f"unsupported metadata two-shot surface {surface!r}")
     transport = _transport(surface, transport)
+    if transport != "pull":
+        resolved_skip_rank = -1
+    else:
+        raw_skip_rank = (
+            getattr(runtime, "skip_rank", -1) if skip_rank is None else skip_rank
+        )
+        resolved_skip_rank = validate_skip_rank(
+            raw_skip_rank,
+            int(runtime.world_size),
+            min_world_size=3,
+            label="two-shot pull skip_rank",
+        )
     if dtype is not torch.bfloat16:
         raise TypeError("BF16 two-shot metadata requires bfloat16")
     if not shape or any(type(extent) is not int or extent <= 0 for extent in shape):
@@ -305,29 +349,30 @@ def query_from_metadata(
     if alignment < 16 or alignment & (alignment - 1):
         raise ValueError("two-shot metadata alignment must be a power of two >= 16")
     rows = (count + int(runtime.row_elems) - 1) // int(runtime.row_elems)
-    call_metadata = FrozenMapping(
-        {
-            "operation": "all_reduce",
-            "dtype": "bfloat16",
-            "scale_dtype": None,
-            "rows": rows,
-            "row_elems": int(runtime.row_elems),
-            "shape": tuple(shape),
-            "stride": tuple(strides),
-            "alignment": alignment,
-            "scale_shape": None,
-            "scale_stride": None,
-            "scale_alignment": None,
-            "output_shape": tuple(shape),
-            "output_stride": tuple(strides),
-            "output_dtype": "bfloat16",
-            "output_alignment": alignment,
-            "transport": transport,
-            "threads": 512,
-            "block_limit": 64,
-            "device_slot_variants": ((False, 0), (True, 0), (True, 1)),
-        }
-    )
+    meta_call = {
+        "operation": "all_reduce",
+        "dtype": "bfloat16",
+        "scale_dtype": None,
+        "rows": rows,
+        "row_elems": int(runtime.row_elems),
+        "shape": tuple(shape),
+        "stride": tuple(strides),
+        "alignment": alignment,
+        "scale_shape": None,
+        "scale_stride": None,
+        "scale_alignment": None,
+        "output_shape": tuple(shape),
+        "output_stride": tuple(strides),
+        "output_dtype": "bfloat16",
+        "output_alignment": alignment,
+        "transport": transport,
+        "threads": 512,
+        "block_limit": 64,
+        "device_slot_variants": ((False, 0), (True, 0), (True, 1)),
+    }
+    if resolved_skip_rank >= 0:
+        meta_call["skip_rank"] = resolved_skip_rank
+    call_metadata = FrozenMapping(meta_call)
     signal_ptr_count, staging_ptr_count, slab_nbytes = _runtime_slab_metadata(runtime)
     setup = FrozenMapping(
         {
@@ -343,6 +388,12 @@ def query_from_metadata(
     )
     if rows > int(runtime.max_rows):
         raise ValueError("two-shot metadata exceeds existing runtime capacity")
+    divisor = pull_shard_divisor(
+        runtime.world_size, resolved_skip_rank, transport=transport
+    )
+    shard_packs = (count // 8 + divisor - 1) // divisor
+    if shard_packs > int(runtime._pack_stride):
+        raise ValueError("two-shot payload staging capacity exceeded")
     return PcieQuery(
         surface=surface,
         world_size=int(runtime.world_size),
@@ -393,6 +444,8 @@ def compile_twoshot_surface(query_payload, ordinal: int):
         )
 
         has_addend = bool(call.get("has_addend", False))
+        skip_rank = int(call.get("skip_rank", -1))
+        skip_kwargs = {"skip_rank": skip_rank} if skip_rank >= 0 else {}
         if call["transport"] == "pull":
             # One launch stages locally, then reads peer slabs for the reduction
             # and for the reduced shards.
@@ -407,6 +460,7 @@ def compile_twoshot_surface(query_payload, ordinal: int):
                         int(call["row_elems"]),
                         int(ordinal),
                         has_addend=has_addend,
+                        **skip_kwargs,
                     )
                 )
                 for device_slot, bias in call["device_slot_variants"]
@@ -523,7 +577,15 @@ class _TwoShotExecutionState:
             call["output_alignment"],
         ):
             raise ValueError("two-shot output metadata differs from preparation")
-        _validate_geometry(self.runtime, call["operation"], payload, scale, out)
+        _validate_geometry(
+            self.runtime,
+            call["operation"],
+            payload,
+            scale,
+            out,
+            transport=call["transport"],
+            skip_rank=int(call.get("skip_rank", -1)),
+        )
         if self.query.surface in _BF16_SURFACES:
             from .pcie_twoshot_bf16 import _require_disjoint
 
