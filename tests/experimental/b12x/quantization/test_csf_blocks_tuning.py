@@ -298,12 +298,14 @@ def test_default_expansion_sm121_selection_and_graph_parity(
     ) as session:
         session.prepare((plan.request(name="default-scales", prepare_call=prepare),))
         selected = plan.selection.config
-        is_sm121 = torch.cuda.get_device_capability(device) == (12, 1)
-        if is_sm121:
+        cc = torch.cuda.get_device_capability(device)
+        is_sm121 = cc == (12, 1)
+        is_sm120 = cc == (12, 0)
+        if is_sm121 or is_sm120:
             direct = 64 <= routes <= experts // 2
             assert selected == CsfExpansionConfig(
                 groups_per_task=8,
-                shared_exceptions=(quantization == "nvfp4"),
+                shared_exceptions=(is_sm121 and quantization == "nvfp4"),
                 bitmap_routes=(routes >= 64 and not direct),
                 direct_routes=direct,
             )

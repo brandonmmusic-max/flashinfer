@@ -126,14 +126,15 @@ BF16 `w4a8_mx` for `num_tokens >= 8`, `dynamic_tile_m in {16, 32}`, and
 token-layout non-deterministic queries without an explicit `dynamic_tile_mn`
 control, `dynamic_tile_m=16` is promoted to `32` (`route_planner="internal"`)
 for `8 * num_experts <= routed_rows <= 32 * num_experts` when the promoted
-configuration is inline-eligible. For untuned CSF scale expansion on SM121
-(`quantization.csf_block_expansion`), four-bit (NVFP4) scale plane pairs enable
-shared-memory exception staging (`shared_exceptions=True`) when the active
-expanded scale output footprint (`min(routes, num_experts)` experts) is at most
-24 MiB, and presence-routed capacities with
-`64 <= routes <= min(num_experts // 2, 192)` default to `direct_routes=True`
-(with `bitmap_routes=False`), which also enables fused route packing
-(`csf_route_pack`) on packed W4A16 plans with `csf_inline_scales=False`.
+configuration is inline-eligible. For untuned CSF scale expansion (`quantization.csf_block_expansion`),
+presence-routed capacities with `64 <= routes <= min(num_experts // 2, 192)`
+default to `direct_routes=True` (with `bitmap_routes=False`) on both SM120 and
+SM121, which also enables fused route packing (`csf_route_pack`) on packed
+W4A16 plans with `csf_inline_scales=False`; SM120 keeps `groups_per_task=8` and
+`shared_exceptions=False`. On SM121, four-bit (NVFP4) scale plane pairs
+additionally enable shared-memory exception staging (`shared_exceptions=True`)
+when the active expanded scale output footprint (`min(routes, num_experts)`
+experts) is at most 24 MiB.
 For eligible non-CSF gated `w4a8_mx` (`fp4_e8m0_k32`) plans on SM121 (see
 `_sm121_w4a8_mx_default_config` in `_tuning.py` for the full guard predicate),
 untuned defaults select grouped `dynamic` `dynamic_tile_m=128` for non-compact

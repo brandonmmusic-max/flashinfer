@@ -381,7 +381,8 @@ def test_untuned_w4a16_sm121_default_csf_route_pack_graph_parity(
         )
         return PreparedCall(run=binding.run, owners=(binding, active))
 
-    is_sm121 = torch.cuda.get_device_capability(device) == (12, 1)
+    cc = torch.cuda.get_device_capability(device)
+    uses_direct_routes = cc in ((12, 0), (12, 1))
     with PreparationSession(
         device=device, autotune=False, compile_workers=0
     ) as session:
@@ -402,16 +403,16 @@ def test_untuned_w4a16_sm121_default_csf_route_pack_graph_parity(
             if plans[1].selection is not None
             else plans[1].prepared.state.config
         )
-        assert exp_cfg.direct_routes is is_sm121
-        assert exp_cfg.bitmap_routes is (not is_sm121)
+        assert exp_cfg.direct_routes is uses_direct_routes
+        assert exp_cfg.bitmap_routes is (not uses_direct_routes)
         assert moe_cfg.backend == "w4a16"
-        if is_sm121:
+        if uses_direct_routes:
             assert moe_cfg.csf_inline_scales is False
         session.freeze()
 
         bindings = tuple(bind(plan.prepared.state) for plan in plans)
         csf_binding = bindings[1][0]
-        assert csf_binding.csf_route_pack is is_sm121
+        assert csf_binding.csf_route_pack is uses_direct_routes
         route_pack = csf_binding.route_pack_launches
         assert route_pack is not None
         assert route_pack.numel_capacity == expected_cap
@@ -459,3 +460,60 @@ def test_untuned_w4a16_sm121_default_csf_route_pack_graph_parity(
                 assert torch.count_nonzero(bindings[1][1]).item() == 0
         for graph in graphs:
             graph.reset()
+
+
+def test_sm120_csf_expansion_default_direct_routes_boundaries():
+    """SM120 enables direct_routes (groups_per_task=8) for 64 <= routes <= min(E//2, 192)."""
+    from b12x._lib.quant.csf_blocks_tuning import (
+        TUNING,
+        CsfExpansionQuery,
+    )
+    from b12x.preparation import DeviceIdentity
+
+    sm120 = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000")
+    sm103 = DeviceIdentity("nvidia", (10, 3), 148, "NVIDIA B300")
+    geom_w13 = (1152, 160, 1, 5, 0, 0, 384, 0, 0)
+    geom_w2 = (5120, 20, 1, 5, 0, 0, 384, 0, 0)
+
+    for routes, want_direct, want_bitmap in (
+        (32, False, False),
+        (63, False, False),
+        (64, True, False),
+        (128, True, False),
+        (192, True, False),
+        (193, False, True),
+        (384, False, True),
+        (6144, False, False),
+    ):
+        q = CsfExpansionQuery(geom_w13, geom_w2, routes, "int32")
+        cfg = TUNING.default_config(q, sm120)
+        TUNING.validate_config(q, cfg, sm120)
+        assert cfg.groups_per_task == 8
+        assert cfg.shared_exceptions is False
+        assert cfg.direct_routes is want_direct
+        assert cfg.bitmap_routes is want_bitmap
+
+    # Independently exercise routes <= experts // 2 (E=126 vs 128 at routes=64)
+    # and routes <= _SM120_DIRECT_ROUTES_MAX (E=512 at routes=192 vs 193).
+    geom_128 = (512, 128, 4, 9, 512, 128, 128, 0, 1)
+    geom_126 = (512, 128, 4, 9, 512, 128, 126, 0, 1)
+    geom_512 = (1280, 160, 4, 9, 1280, 160, 512, 0, 1)
+    for geom, routes, want_direct, want_bitmap in (
+        (geom_128, 64, True, False),
+        (geom_126, 64, False, True),
+        (geom_512, 192, True, False),
+        (geom_512, 193, False, True),
+    ):
+        q = CsfExpansionQuery(geom, geom, routes, "int64")
+        cfg = TUNING.default_config(q, sm120)
+        TUNING.validate_config(q, cfg, sm120)
+        assert cfg.groups_per_task == 8
+        assert cfg.shared_exceptions is False
+        assert cfg.direct_routes is want_direct
+        assert cfg.bitmap_routes is want_bitmap
+
+    q_mid = CsfExpansionQuery(geom_w13, geom_w2, 128, "int32")
+    cfg_other = TUNING.default_config(q_mid, sm103)
+    assert cfg_other.groups_per_task == 8
+    assert cfg_other.direct_routes is False
+    assert cfg_other.bitmap_routes is True

@@ -113,8 +113,13 @@ def _validate_config(query, config, device):
 
 
 _PREFILL_MIN_GROUPS_PER_TASK = 8
+_SM120_DIRECT_ROUTES_MAX = 192
 _SM121_DIRECT_ROUTES_MAX = 192
 _SM121_SHARED_EXCEPTIONS_MAX_OUTPUT_BYTES = 24 * 1024 * 1024
+
+
+def _is_sm120(device) -> bool:
+    return device is not None and getattr(device, "compute_capability", None) == (12, 0)
 
 
 def _is_sm121(device) -> bool:
@@ -135,25 +140,36 @@ def _active_output_bytes(query: CsfExpansionQuery) -> int:
 
 def _default_config(query: CsfExpansionQuery, device) -> CsfExpansionConfig:
     uses_presence = _uses_presence(query)
-    if not _is_sm121(device):
+    is_sm120 = _is_sm120(device)
+    if not _is_sm121(device) and not is_sm120:
         return CsfExpansionConfig(
             shared_exceptions=False,
             bitmap_routes=uses_presence,
         )
     experts = query.first[6]
-    # On SM121 (48 SMs, 24 MiB L2), presence-routed batches up to half the
-    # expert count and at most 192 routes avoid the extra presence-marking
-    # kernel and empty-slot CTA drain by scanning routes directly. For packed
-    # W4A16 plans using expanded scales, direct_routes=True also enables fused
-    # route packing (csf_route_pack) inside the expansion launch.
+    # Presence-routed batches up to half the expert count and at most
+    # direct_routes_max routes avoid the extra presence-marking kernel and
+    # empty-slot CTA drain by scanning routes directly. For packed W4A16 plans
+    # using expanded scales, direct_routes=True also enables fused route packing
+    # (csf_route_pack).
+    direct_routes_max = (
+        _SM120_DIRECT_ROUTES_MAX if is_sm120 else _SM121_DIRECT_ROUTES_MAX
+    )
     direct_routes = (
         uses_presence
         and query.routes * 2 <= experts
-        and query.routes <= _SM121_DIRECT_ROUTES_MAX
+        and query.routes <= direct_routes_max
     )
+    if is_sm120:
+        return CsfExpansionConfig(
+            groups_per_task=8,
+            shared_exceptions=False,
+            bitmap_routes=uses_presence and not direct_routes,
+            direct_routes=direct_routes,
+        )
     # Four-bit (NVFP4) scale payloads whose active expanded footprint fits
-    # within L2 stage exception patches in shared memory to avoid scattered
-    # global byte writes.
+    # within SM121 L2 stage exception patches in shared memory to avoid
+    # scattered global byte writes.
     shared_exceptions = (
         query.first[2] == 4
         and query.second[2] == 4

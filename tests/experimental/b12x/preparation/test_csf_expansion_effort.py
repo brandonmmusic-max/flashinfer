@@ -181,45 +181,55 @@ def test_sm121_default_config_bounds_and_non_sm121_isolation():
             bitmap_routes=want_bitmap,
             direct_routes=want_direct,
         ), (routes, sm121_cfg)
+        sm120_cfg = expansion.TUNING.default_config(q, sm120)
+        assert sm120_cfg == expansion.CsfExpansionConfig(
+            groups_per_task=8,
+            shared_exceptions=False,
+            bitmap_routes=want_bitmap,
+            direct_routes=want_direct,
+        ), (routes, sm120_cfg)
         baseline = expansion.CsfExpansionConfig(
             groups_per_task=8,
             shared_exceptions=False,
             bitmap_routes=expansion._uses_presence(q),
             direct_routes=False,
         )
-        for non_sm121 in (None, sm120, sm103):
-            assert expansion.TUNING.default_config(q, non_sm121) == baseline
+        for non_sm12x in (None, sm103):
+            assert expansion.TUNING.default_config(q, non_sm12x) == baseline
 
-    # Exact E=128 vs E=126 boundary at routes=64 and E=512 at routes=192 vs 193.
+    # Exact E=128 vs E=126 boundary at routes=64 and E=512 at routes=192 vs 193
+    # on both SM121 and SM120 (independently exercises _SM120_DIRECT_ROUTES_MAX).
     g128 = (512, 128, 4, 9, 512, 128, 128, 0, 1)
     g126 = (512, 128, 4, 9, 512, 128, 126, 0, 1)
     g512 = (1280, 160, 4, 9, 1280, 160, 512, 0, 1)
-    assert (
-        expansion.TUNING.default_config(
-            expansion.CsfExpansionQuery(g128, g128, 64, "int32"), sm121
-        ).direct_routes
-        is True
-    )
-    assert (
-        expansion.TUNING.default_config(
-            expansion.CsfExpansionQuery(g126, g126, 64, "int32"), sm121
-        ).direct_routes
-        is False
-    )
-    assert (
-        expansion.TUNING.default_config(
-            expansion.CsfExpansionQuery(g512, g512, 192, "int64"), sm121
-        ).direct_routes
-        is True
-    )
-    assert (
-        expansion.TUNING.default_config(
-            expansion.CsfExpansionQuery(g512, g512, 193, "int64"), sm121
-        ).direct_routes
-        is False
-    )
+    for dev in (sm121, sm120):
+        assert (
+            expansion.TUNING.default_config(
+                expansion.CsfExpansionQuery(g128, g128, 64, "int32"), dev
+            ).direct_routes
+            is True
+        )
+        assert (
+            expansion.TUNING.default_config(
+                expansion.CsfExpansionQuery(g126, g126, 64, "int32"), dev
+            ).direct_routes
+            is False
+        )
+        assert (
+            expansion.TUNING.default_config(
+                expansion.CsfExpansionQuery(g512, g512, 192, "int64"), dev
+            ).direct_routes
+            is True
+        )
+        assert (
+            expansion.TUNING.default_config(
+                expansion.CsfExpansionQuery(g512, g512, 193, "int64"), dev
+            ).direct_routes
+            is False
+        )
 
-    # Exact 24 MiB boundary: 24 MiB inclusive enables shared_exceptions; +4 KiB disables it.
+    # Exact 24 MiB boundary: 24 MiB inclusive enables shared_exceptions on SM121;
+    # +4 KiB disables it; SM120 keeps shared_exceptions=False.
     exact_24m = (
         128,
         128,
@@ -237,6 +247,12 @@ def test_sm121_default_config_bounds_and_non_sm121_isolation():
         ).shared_exceptions
         is True
     )  # 768 * 32 KiB == 24 MiB
+    assert (
+        expansion.TUNING.default_config(
+            expansion.CsfExpansionQuery(exact_24m, exact_24m, 768, "int32"), sm120
+        ).shared_exceptions
+        is False
+    )
     assert (
         expansion.TUNING.default_config(
             expansion.CsfExpansionQuery(exact_24m, exact_24m, 769, "int32"), sm121
