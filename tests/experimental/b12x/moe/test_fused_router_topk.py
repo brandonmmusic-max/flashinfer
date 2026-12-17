@@ -394,7 +394,9 @@ def test_fused_router_topk_sass_prefetch_before_acqbulk_and_zero_spill() -> None
     assert len(pks) == 1
 
     cache_dir = (
-        str(_b12x_compiler._disk_cache_root())
+        str(_b12x_compiler._cute_compile_cache_dir())
+        if hasattr(_b12x_compiler, "_cute_compile_cache_dir")
+        else str(_b12x_compiler._disk_cache_root())
         if hasattr(_b12x_compiler, "_disk_cache_root")
         else os.path.expanduser("~/.cache/b12x")
     )
@@ -654,3 +656,336 @@ def test_fused_router_topk_e192_4b_bias_align_and_exact_score_parity(
     assert torch.equal(ids, ref_ids)
     torch.testing.assert_close(tl, ref_tl, atol=0.0, rtol=0.0)
     torch.testing.assert_close(rw, ref_rw, atol=1e-6, rtol=1e-6)
+
+
+def test_fused_router_topk_dsmem_multi_cta_final_graph_and_empty_partials(
+    monkeypatch,
+) -> None:
+    """Exercise multi_cta_final (max_rows=32 > warps=10) DSMEM flag broadcast, empty partials, and CUDA-graph replay."""
+    from b12x._lib.utils.device import get_active_sm_count
+    from b12x._lib.utils.dsmem import SM120_DSMEM_AUTO_CLUSTER_SIZES
+
+    require_b12x()
+    monkeypatch.delenv("B12X_SM120_DSMEM_SPLIT", raising=False)
+    device = torch.device("cuda", torch.cuda.current_device())
+    h, e, k, rows = 5120, 384, 8, 32
+    if not fused_moe.supports_fused_router_topk(device, 32, h, e, k):
+        pytest.skip("SM120 required for fused router top-k")
+
+    gen = torch.Generator(device=device).manual_seed(321)
+    x = (torch.randn((rows, h), device=device, generator=gen) * 0.25).bfloat16()
+    w = (torch.randn((e, h), device=device, generator=gen) * 0.05).bfloat16()
+    cb = torch.randn((e,), device=device, generator=gen, dtype=torch.float32) * 0.1
+
+    runner = fused_moe.compile_fused_router_topk(
+        device.index,
+        h,
+        e,
+        k,
+        max_rows=32,
+        score_func="sigmoid",
+        renormalize=True,
+        has_correction_bias=True,
+        bias_dtype=torch.float32,
+        use_pdl=True,
+    )
+    load_programs(runner)
+    if not getattr(runner, "use_dsmem", False):
+        pytest.skip("DSMEM cluster launch not enabled on this device")
+
+    active_sms = int(get_active_sm_count(device.index))
+    expected_sk = fused_moe.fused_router_topk_split_k(
+        h, e, active_sms, allow_dsmem=True
+    )
+    assert runner.split_k == expected_sk
+    assert runner.split_k in SM120_DSMEM_AUTO_CLUSTER_SIZES
+    # DSMEM split-K consumes zero global partials scratch.
+    partials = torch.empty((0,), dtype=torch.float32, device=device)
+    counter = torch.zeros(
+        fused_moe.fused_router_topk_counter_shape(e),
+        dtype=torch.int32,
+        device=device,
+    )
+    logits = torch.empty((rows, e), dtype=torch.float32, device=device)
+    tl = torch.empty((rows, k), dtype=torch.float32, device=device)
+    ids = torch.empty((rows, k), dtype=torch.int32, device=device)
+    rw = torch.empty((rows, k), dtype=torch.float32, device=device)
+
+    runner(
+        x,
+        w,
+        partials,
+        counter,
+        tl,
+        ids,
+        rw,
+        router_logits=logits,
+        correction_bias=cb,
+        routed_scaling_factor=2.5,
+    )
+    torch.cuda.synchronize(device)
+    ref_logits = _reference_linear_fp32(x, w)
+    assert (logits - ref_logits).abs().max().item() < 1e-4
+    ref_tl, ref_ids, ref_rw = _run_reference_route(
+        logits,
+        k,
+        score_func="sigmoid",
+        renormalize=True,
+        correction_bias=cb,
+        routed_scaling_factor=2.5,
+    )
+    assert torch.all(counter == 0)
+    assert torch.equal(ids, ref_ids)
+    torch.testing.assert_close(tl, ref_tl, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(rw, ref_rw, atol=1e-6, rtol=1e-6)
+
+    expected_ids = ids.clone()
+    expected_tl = tl.clone()
+    expected_rw = rw.clone()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        runner(
+            x,
+            w,
+            partials,
+            counter,
+            tl,
+            ids,
+            rw,
+            router_logits=logits,
+            correction_bias=cb,
+            routed_scaling_factor=2.5,
+        )
+    torch.cuda.synchronize(device)
+    alloc_before = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+    for _ in range(100):
+        ids.fill_(-1)
+        tl.zero_()
+        rw.zero_()
+        graph.replay()
+    torch.cuda.synchronize(device)
+    assert torch.cuda.memory_stats(device)["allocation.all.allocated"] == alloc_before
+    assert torch.all(counter == 0)
+    assert torch.equal(ids, expected_ids)
+    assert torch.equal(tl, expected_tl)
+    assert torch.equal(rw, expected_rw)
+    graph.reset()
+
+
+def test_fused_router_topk_dsmem_gating_and_fallback(monkeypatch) -> None:
+    """Verify auto DSMEM gating, non-DSMEM fallback, and cache isolation across SM12x SM counts."""
+    from b12x._lib.intrinsics.arch import get_sm_version
+    from b12x._lib.utils.device import get_active_sm_count
+    from b12x._lib.utils.dsmem import sm120_dsmem_cluster_feasible
+
+    require_b12x()
+    monkeypatch.delenv("B12X_SM120_DSMEM_SPLIT", raising=False)
+    device = torch.device("cuda", torch.cuda.current_device())
+    if not fused_moe.supports_fused_router_topk(device, 32, 5120, 128, 8):
+        pytest.skip("SM12x required for fused router top-k")
+
+    # Pure split-K policy checks across representative SM12x SM counts.
+    assert fused_moe.fused_router_topk_split_k(5120, 384, 170, allow_dsmem=True) == 4
+    assert fused_moe.fused_router_topk_split_k(5120, 384, 170, allow_dsmem=False) == 5
+    assert fused_moe.fused_router_topk_split_k(5120, 384, 84, allow_dsmem=True) == 2
+    assert fused_moe.fused_router_topk_split_k(5120, 384, 48, allow_dsmem=True) == 1
+    assert fused_moe.fused_router_topk_split_k(5120, 128, 48, allow_dsmem=True) == 4
+    assert fused_moe.fused_router_topk_split_k(5120, 128, 48, allow_dsmem=False) == 5
+
+    active_sms = int(get_active_sm_count(device.index))
+    sm_ver = get_sm_version(device.index)
+
+    # E=128 (n_blocks=8) has max_split >= 5 on all SM12x SKUs (>= 48 SMs).
+    expected_sk_nodsmem_128 = fused_moe.fused_router_topk_split_k(
+        5120, 128, active_sms, allow_dsmem=False
+    )
+    expected_sk_dsmem_128 = fused_moe.fused_router_topk_split_k(
+        5120, 128, active_sms, allow_dsmem=True
+    )
+
+    # Explicit use_dsmem=False selects the global-scratch path.
+    r_nodsmem = fused_moe.compile_fused_router_topk(
+        device.index, 5120, 128, 8, max_rows=32, use_dsmem=False
+    )
+    assert r_nodsmem.use_dsmem is False
+    assert r_nodsmem.split_k == expected_sk_nodsmem_128
+
+    # split_k=8 must not auto-enable 8-CTA clusters when use_dsmem is None.
+    r_sk8 = fused_moe.compile_fused_router_topk(
+        device.index, 5120, 128, 8, max_rows=32, split_k=8
+    )
+    assert r_sk8.use_dsmem is False
+    assert r_sk8.split_k == 8
+
+    # Auto mode enables DSMEM only on SM120 when cluster launch is feasible,
+    # and B12X_SM120_DSMEM_SPLIT=0 must bypass the DSMEM cache entry cleanly.
+    r_auto = fused_moe.compile_fused_router_topk(
+        device.index, 5120, 128, 8, max_rows=32
+    )
+    want_auto = sm_ver == 120 and sm120_dsmem_cluster_feasible(
+        device.index, num_splits=expected_sk_dsmem_128
+    )
+    assert r_auto.use_dsmem is want_auto
+    assert r_auto.split_k == (
+        expected_sk_dsmem_128 if want_auto else expected_sk_nodsmem_128
+    )
+
+    monkeypatch.setenv("B12X_SM120_DSMEM_SPLIT", "0")
+    r_env_off = fused_moe.compile_fused_router_topk(
+        device.index, 5120, 128, 8, max_rows=32
+    )
+    assert r_env_off.use_dsmem is False
+    assert r_env_off.split_k == expected_sk_nodsmem_128
+
+
+def test_fused_router_topk_dsmem_feasibility_validation_and_sm121_isolation(
+    monkeypatch,
+) -> None:
+    """CPU contract checks for SMEM sizing, non-DSMEM preservation, SM121 isolation, and cluster validation."""
+    from types import SimpleNamespace
+
+    from b12x.moe import _fused_router_topk as mod
+
+    # 1. Dynamic SMEM formula matches CuTe SharedStorage.size_in_bytes() across shapes.
+    for h, e, mr, sk in (
+        (5120, 384, 1, 4),
+        (5120, 384, 8, 4),
+        (5120, 384, 16, 4),
+        (5120, 384, 32, 4),
+        (2048, 256, 24, 2),
+    ):
+        kern = mod.FusedRouterTopKKernel(
+            h, e, 8, max_rows=mr, split_k=sk, use_dsmem=True
+        )
+        assert (
+            mod._fused_router_dsmem_smem_bytes(kern.warps, mr)
+            == kern._shared_storage_cls().size_in_bytes()
+        )
+
+    # 2. Non-DSMEM path preserves baseline _MAX_WARPS=8 warp and split_k selection.
+    assert mod.fused_router_topk_split_k(5120, 384, 188) == 5
+    assert mod.fused_router_topk_split_k(640, 384, 188) == 1
+    k_nodsmem = mod.FusedRouterTopKKernel(640, 384, 8, split_k=1, use_dsmem=False)
+    assert k_nodsmem.warps == 5
+    k_nodsmem_5120 = mod.FusedRouterTopKKernel(5120, 384, 8, split_k=5, use_dsmem=False)
+    assert k_nodsmem_5120.warps == 8
+    k_dsmem_5120 = mod.FusedRouterTopKKernel(5120, 384, 8, split_k=4, use_dsmem=True)
+    assert k_dsmem_5120.warps == 10
+
+    # 3. Cache inspection helpers forward from compile_fused_router_topk.
+    assert (
+        mod.compile_fused_router_topk.cache_clear
+        == mod._compile_fused_router_topk_cached.cache_clear
+    )
+    assert (
+        mod.compile_fused_router_topk.cache_info
+        == mod._compile_fused_router_topk_cached.cache_info
+    )
+
+    monkeypatch.delenv("B12X_SM120_DSMEM_SPLIT", raising=False)
+    calls: list[tuple[int, bool]] = []
+
+    def _fake_cached(
+        ordinal,
+        hidden,
+        experts,
+        top_k,
+        max_rows,
+        eff_split_k,
+        score_func,
+        renormalize,
+        has_correction_bias,
+        has_image_bias,
+        has_valid_tokens,
+        bias_dtype,
+        use_pdl,
+        eff_use_dsmem,
+    ):
+        del (
+            ordinal,
+            hidden,
+            experts,
+            top_k,
+            max_rows,
+            score_func,
+            renormalize,
+            has_correction_bias,
+            has_image_bias,
+            has_valid_tokens,
+            bias_dtype,
+            use_pdl,
+        )
+        calls.append((eff_split_k, eff_use_dsmem))
+        return SimpleNamespace(split_k=eff_split_k, use_dsmem=eff_use_dsmem)
+
+    monkeypatch.setattr(mod, "_compile_fused_router_topk_cached", _fake_cached)
+    monkeypatch.setattr(mod, "get_active_sm_count", lambda _ord: 188)
+
+    # 4. SM121 (48-SM GB10) does not auto-enable DSMEM, keeping default behavior unchanged until measured.
+    monkeypatch.setattr(mod, "get_sm_version", lambda _ord: 121)
+    monkeypatch.setattr(mod, "get_active_sm_count", lambda _ord: 48)
+    calls.clear()
+    r_sm121 = mod.compile_fused_router_topk(0, 5120, 128, 8, max_rows=32)
+    assert r_sm121.use_dsmem is False
+    assert r_sm121.split_k == 5
+    assert calls == [(5, False)]
+    monkeypatch.setattr(mod, "get_active_sm_count", lambda _ord: 188)
+
+    # 5. Explicit use_dsmem=True enforces sm120_dsmem_cluster_feasible (both split_k=None and explicit).
+    monkeypatch.setattr(
+        mod, "sm120_dsmem_cluster_feasible", lambda _ord, *, num_splits: False
+    )
+    with pytest.raises(ValueError, match="not supported"):
+        mod.compile_fused_router_topk(0, 5120, 384, 8, max_rows=32, use_dsmem=True)
+    with pytest.raises(ValueError, match="not supported"):
+        mod.compile_fused_router_topk(
+            0, 5120, 384, 8, max_rows=32, split_k=4, use_dsmem=True
+        )
+
+    # 6. Post-compile validate_launcher_dsmem_cluster failure:
+    #    - auto mode with split_k=None falls back to allow_dsmem=False split_k (5).
+    #    - auto mode with explicit split_k=4 falls back to split_k=4, use_dsmem=False.
+    #    - explicit use_dsmem=True raises RuntimeError.
+    monkeypatch.setattr(mod, "get_sm_version", lambda _ord: 120)
+    monkeypatch.setattr(mod, "sm120_dsmem_auto_enabled", lambda *_a, **_kw: True)
+    monkeypatch.setattr(
+        mod, "sm120_dsmem_cluster_feasible", lambda _ord, *, num_splits: True
+    )
+    monkeypatch.setattr(mod, "sm120_dsmem_auto_requires_single_wave", lambda _ord: True)
+    monkeypatch.setattr(
+        mod, "validate_launcher_dsmem_cluster", lambda *_a, **_kw: False
+    )
+
+    calls.clear()
+    r_fb_auto = mod.compile_fused_router_topk(0, 5120, 384, 8, max_rows=32)
+    assert r_fb_auto.use_dsmem is False
+    assert r_fb_auto.split_k == 5
+    assert calls == [(4, True), (5, False)]
+
+    calls.clear()
+    r_fb_sk4 = mod.compile_fused_router_topk(0, 5120, 384, 8, max_rows=32, split_k=4)
+    assert r_fb_sk4.use_dsmem is False
+    assert r_fb_sk4.split_k == 4
+    assert calls == [(4, True), (4, False)]
+
+    with pytest.raises(RuntimeError, match="cannot launch cluster_size=4"):
+        mod.compile_fused_router_topk(
+            0, 5120, 384, 8, max_rows=32, split_k=4, use_dsmem=True
+        )
+
+    # 7. Small green context (16 SMs) with explicit split_k=2 and n_blocks=24 is rejected
+    #    by sm120_dsmem_auto_enabled single-wave gating.
+    from b12x._lib.utils import dsmem as dsmem_mod
+
+    monkeypatch.setattr(
+        mod, "sm120_dsmem_auto_enabled", dsmem_mod.sm120_dsmem_auto_enabled
+    )
+    monkeypatch.setattr(dsmem_mod, "get_sm_version", lambda _ord: 120)
+    monkeypatch.setattr(dsmem_mod, "device_cluster_launch_supported", lambda _ord: True)
+    monkeypatch.setattr(dsmem_mod, "get_active_sm_count", lambda _ord, stream=None: 16)
+    monkeypatch.setattr(dsmem_mod, "device_sm_limits", lambda _ord: (102400, 65536))
+    monkeypatch.setattr(dsmem_mod, "_cuda_device_ordinal", lambda _ord: 0)
+    assert mod._fused_router_auto_dsmem(0, 5120, 384, 32, 2) is False
+    monkeypatch.setattr(dsmem_mod, "get_active_sm_count", lambda _ord, stream=None: 24)
+    assert mod._fused_router_auto_dsmem(0, 5120, 384, 32, 2) is True

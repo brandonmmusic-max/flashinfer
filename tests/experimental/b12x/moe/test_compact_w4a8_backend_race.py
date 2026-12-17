@@ -400,16 +400,16 @@ def test_round3_fused_router_fences_split_csf_and_token_outer_event(monkeypatch)
     from b12x.moe.fused_moe import _binding_ops, _impl, api
     from b12x.moe.fused_moe._token_outer import TokenOuterBinding
 
-    # 1. FusedRouterTopK emits GPU-scope acquire/release fences at all 3 arrival barriers
-    #    plus both winning-CTA consumer entry points, uses exact routing.py score math,
-    #    bumps compile spec to v8, and aligns bias_align with vec4_e (logits_align == 16).
+    # 1. FusedRouterTopK emits GPU-scope acquire/release fences at all arrival barriers
+    #    plus winning-CTA consumer entry points, uses exact routing.py score math,
+    #    bumps compile spec to v9, and aligns bias_align with vec4_e (logits_align == 16).
     k_src = inspect.getsource(_fused_router_topk.FusedRouterTopKKernel)
     assert k_src.count("_fence_acq_rel_gpu()") >= 5
     assert "fastmath=True" not in k_src
     assert "cute.math.log1p(" in k_src
     assert "div_rn_f32(" in k_src
-    comp_src = inspect.getsource(_fused_router_topk.compile_fused_router_topk)
-    assert 'KernelCompileSpec.from_key("moe.fused_router_topk", 8, key)' in comp_src
+    comp_src = inspect.getsource(_fused_router_topk._compile_fused_router_topk_cached)
+    assert 'KernelCompileSpec.from_key("moe.fused_router_topk", 9, key)' in comp_src
     assert "logits_align == 16" in comp_src
     assert "optionally writes" not in (_fused_router_topk.__doc__ or "")
 

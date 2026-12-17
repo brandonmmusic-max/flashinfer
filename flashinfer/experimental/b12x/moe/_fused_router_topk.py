@@ -1,30 +1,32 @@
 """Single-launch SM120 fused BF16 Router GEMV + Top-K with PDL weight prefetch.
 
-For decode/verify/draft batches (``M <= 32``, ``H % 64 == 0``, ``1 <= E <= 1024``,
-``1 <= K <= 32``), fuses the router linear projection ``x @ weight.T`` and
-DeepSeek-V4.1 Top-K selection (``sigmoid`` / ``softmax`` / ``sqrtsoftplus``,
-optional ``correction_bias``, ``image_correction_bias`` + ``image_mask``,
-``num_valid_tokens``, renormalization, and ``routed_scaling_factor``) into a
-single CUDA-graph-safe CuTe DSL launch:
+For decode, verify, and draft batches (``M <= 32``, ``H % 64 == 0``,
+``1 <= E <= 1024``, ``1 <= K <= 32``), fuses the router linear projection
+``x @ weight.T`` and Top-K selection (``sigmoid`` / ``softmax`` /
+``sqrtsoftplus``, optional ``correction_bias``, ``image_correction_bias`` +
+``image_mask``, ``num_valid_tokens``, renormalization, and
+``routed_scaling_factor``) into a single CUDA-graph-safe CuTe DSL launch:
 
 1. Launches with SM120 PDL (``use_pdl=True``) and prefetches up to 2 K-chunks
    per warp of the immutable BF16 router weights directly into registers via
-   streaming ``ld.global.nc`` BEFORE calling ``griddepcontrol_wait()``. For
-   DeepSeek-V4.1 (``H=5120, E=384, split_k=5`` -> 120 CTAs, 8 warps,
-   ``chunks_per_warp=2``), **100% of the 3.93 MB router weight matrix**
-   prefetches into registers over idle GDDR7 during the preceding PCIe
+   streaming ``ld.global.nc`` before ``griddepcontrol.wait``. On SM120 with
+   DSMEM clusters (``H=5120, E=384, split_k=4`` -> 96 CTAs in 24 4-CTA
+   clusters, 10 warps/CTA, ``chunks_per_warp=2``), 100% of the 3.93 MB router
+   weight matrix prefetches into registers over idle GDDR7 during the preceding
    ``ClusterMhcAllReducePostYNorm`` spin-wait.
-2. After ``griddepcontrol_wait()``, reads the freshly produced L2-resident
-   activations via coherent ``ld.global.v4.u32``, executes BF16 ``m16n8k16``
-   Tensor Core MMAs, writes split-K FP32 partials into caller-owned scratch,
-   and performs a deadlock-free GPU-scope release-acquire atomic arrival on a
-   caller-owned ``arrive_counter`` (reset to 0 by the last CTA for CUDA-graph
-   replay safety).
-3. The single last-arriving CTA reduces partials across all warps in parallel
-   (1 warp per token for ``M <= 8``), writes ``router_logits``,
-   computes bit-exact IEEE-754 descending-ID tie-broken Top-K (matching
+2. After ``griddepcontrol.wait``, reads L2-resident activations via coherent
+   ``ld.global.v4.u32``, executes BF16 ``m16n8k16`` Tensor Core MMAs, reduces
+   split-K partials in-cluster via DSMEM ``ld_dsm_v4_f32`` (or global scratch
+   when DSMEM clusters are unavailable), writes finalized FP32
+   ``router_logits`` via 128-bit ``st.global.v4.f32``, and executes a
+   deadlock-free GPU-scope release-acquire atomic arrival on a caller-owned
+   self-resetting ``arrive_counter``.
+3. The last-arriving cluster (1 CTA for ``max_rows <= warps``, or all ``split_k``
+   cluster CTAs via DSMEM flag broadcast for ``max_rows > warps``) reads finalized
+   ``router_logits`` from L2 across warps in parallel, computes bit-exact
+   IEEE-754 descending-ID tie-broken Top-K (matching
    ``b12x.moe._shared.routing.route_topk``), and emits
-   ``griddepcontrol_launch_dependents()`` directly into downstream MoE kernels.
+   ``griddepcontrol.launch_dependents`` for downstream MoE kernels.
 """
 
 from __future__ import annotations
@@ -39,12 +41,16 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_compiled
+from b12x._lib.intrinsics.arch import get_sm_version
+from b12x._lib.intrinsics.dsmem import ld_dsm_v4_f32
 from b12x._lib.intrinsics.math import div_rn_f32, fabs_f32, fmax_f32
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
     ld_global_cg_f32,
     ld_global_nc_v4_u32,
     ld_global_v4_u32,
+    shared_ptr_to_u32,
+    st_global_v4_f32,
     u32_as_f32,
 )
 from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
@@ -56,6 +62,15 @@ from b12x._lib.utils.device import (
     current_cuda_stream,
     get_active_sm_count,
 )
+from b12x._lib.utils.dsmem import (
+    SM120_DSMEM_AUTO_CLUSTER_SIZES,
+    SM120_DSMEM_CLUSTER_SIZES,
+    dsmem_partials_smem_bytes,
+    sm120_dsmem_auto_enabled,
+    sm120_dsmem_auto_requires_single_wave,
+    sm120_dsmem_cluster_feasible,
+    validate_launcher_dsmem_cluster,
+)
 from b12x._lib.utils.pointers import make_ptr
 
 FUSED_ROUTER_TOPK_MAX_ROWS = 32
@@ -64,6 +79,7 @@ FUSED_ROUTER_TOPK_MAX_K = 32
 _CHUNK_K = 64
 _LANES = 32
 _MAX_WARPS = 8
+_DSMEM_MAX_WARPS = 10
 
 
 @dsl_user_op
@@ -315,6 +331,32 @@ def _pack_u64_key_id(key_u32: Uint32, expert_id: Int32, *, loc=None, ip=None) ->
     )
 
 
+@dsl_user_op
+def _st_dsm_i32(
+    smem_addr: Int32, peer_rank: Int32, val: Int32, *, loc=None, ip=None
+) -> None:
+    """Store one int32 scalar into a peer CTA's shared memory via DSMEM."""
+    llvm.inline_asm(
+        None,
+        [
+            Int32(smem_addr).ir_value(loc=loc, ip=ip),
+            Int32(peer_rank).ir_value(loc=loc, ip=ip),
+            Int32(val).ir_value(loc=loc, ip=ip),
+        ],
+        """{
+            .reg .u32 raddr;
+            mapa.shared::cluster.u32 raddr, $0, $1;
+            st.shared::cluster.s32 [raddr], $2;
+        }""",
+        "r,r,r,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
 @cute.jit
 def _warp_reduce_sum_f32(val: Float32) -> Float32:
     val = val + cute.arch.shuffle_sync_bfly(val, offset=16)
@@ -340,30 +382,108 @@ def _flat(pointer: cute.Pointer):
     return cute.make_tensor(pointer, cute.make_layout((Int64(1) << Int64(40),)))
 
 
-def fused_router_topk_split_k(hidden: int, experts: int, sm_count: int) -> int:
-    """Select split-K maximizing SM occupancy while keeping full single-wave co-residency.
+def _select_warps(chunks_per_split: int, *, use_dsmem: bool = False) -> int:
+    """Pick the largest warp count dividing ``chunks_per_split`` within the path limit."""
+    max_warps = _DSMEM_MAX_WARPS if use_dsmem else _MAX_WARPS
+    warps = min(max_warps, int(chunks_per_split))
+    while warps > 1 and int(chunks_per_split) % warps != 0:
+        warps -= 1
+    return warps
+
+
+def _fused_router_dsmem_smem_bytes(warps: int, max_rows: int) -> int:
+    """Return dynamic shared-memory bytes for ``FusedRouterTopKKernel`` with ``use_dsmem=True``."""
+    return dsmem_partials_smem_bytes(warps, max_rows, 1) + int(max_rows) * 16 * 4
+
+
+def _fused_router_auto_dsmem(
+    ordinal: int,
+    hidden: int,
+    experts: int,
+    max_rows: int,
+    split_k: int,
+) -> bool:
+    """Return True when automatic SM120 DSMEM cluster split-K is eligible and single-wave."""
+    if get_sm_version(ordinal) != 120:
+        return False
+    hidden = int(hidden)
+    experts = int(experts)
+    max_rows = int(max_rows)
+    split_k = int(split_k)
+    if (
+        hidden <= 0
+        or hidden % _CHUNK_K != 0
+        or experts <= 0
+        or max_rows <= 0
+        or split_k not in SM120_DSMEM_AUTO_CLUSTER_SIZES
+    ):
+        return False
+    total_chunks = hidden // _CHUNK_K
+    if total_chunks % split_k != 0:
+        return False
+    warps = _select_warps(total_chunks // split_k, use_dsmem=True)
+    n_blocks = (experts + 15) // 16
+    max_m_tiles = (max_rows + 7) // 8
+    experts_per_lane = (experts + 31) // 32
+    est_regs = max(48 + 10 * max_m_tiles, 48 + 4 * experts_per_lane)
+    return sm120_dsmem_auto_enabled(
+        ordinal,
+        n_blocks=n_blocks,
+        split_k=split_k,
+        warps=warps,
+        max_rows=max_rows,
+        n_tiles=1,
+        estimated_regs_per_thread=est_regs,
+        max_rows_for_split4=None,
+        env_var=None,
+    )
+
+
+def fused_router_topk_split_k(
+    hidden: int, experts: int, sm_count: int, *, allow_dsmem: bool = False
+) -> int:
+    """Select split-K maximizing SM occupancy while keeping single-wave co-residency.
 
     Reserves 16 SMs on >=128-SM GPUs so ``FusedRouterTopKKernel`` co-resides 100%
     simultaneously with ``ClusterMhcAllReducePostYNorm`` (4..16 CTAs) during PDL
-    weight prefetch. For ``H=5120, E=384`` on 188-SM SM120, selects ``split_k=5``
-    (``24 * 5 = 120`` CTAs, ``chunks_per_warp=2`` -> 100% of the 3.93 MB router
-    weight matrix prefetched into registers before ``griddepcontrol_wait()``).
+    weight prefetch. When ``allow_dsmem=True``, prefers SM120 hardware DSMEM
+    cluster sizes ``(4, 2)`` that allow 100% register weight prefetch
+    (``chunks_per_warp <= 2``) with zero global split-K partials. For
+    ``H=5120, E=384`` on 170/188-SM SM120, ``allow_dsmem=True`` selects
+    ``split_k=4`` (``24 * 4 = 96`` CTAs, ``cluster=(1, 4, 1)``, 10 warps,
+    ``chunks_per_warp=2`` -> 100% of the 3.93 MB router weight matrix prefetched
+    into registers before ``griddepcontrol_wait()``); when ``allow_dsmem=False``,
+    selects ``split_k=5`` (120 CTAs, 8 warps) for global-scratch fallback.
     """
     hidden = int(hidden)
     experts = int(experts)
     sm_count = int(sm_count)
     total_chunks = hidden // _CHUNK_K
     n_blocks = (experts + 15) // 16
+    if total_chunks <= 0 or n_blocks <= 0:
+        return 1
     sm_budget = (
         max(n_blocks, sm_count - 16) if sm_count >= 128 else max(n_blocks, sm_count - 8)
     )
     max_split = max(1, sm_budget // n_blocks)
+    if allow_dsmem:
+        # Prefer DSMEM cluster sizes (4, 2) with full register weight prefetch (chunks_per_warp <= 2).
+        for sk in sorted(SM120_DSMEM_AUTO_CLUSTER_SIZES, reverse=True):
+            if sk <= max_split and total_chunks % sk == 0:
+                chunks_per_split = total_chunks // sk
+                warps = _select_warps(chunks_per_split, use_dsmem=True)
+                if chunks_per_split // warps <= 2:
+                    return sk
+        # Next prefer any DSMEM cluster size (4, 2) that divides total_chunks.
+        for sk in sorted(SM120_DSMEM_AUTO_CLUSTER_SIZES, reverse=True):
+            if sk <= max_split and total_chunks % sk == 0:
+                return sk
     best = 1
     for sk in range(min(max_split, total_chunks), 0, -1):
         if total_chunks % sk == 0:
             chunks_per_split = total_chunks // sk
             # Prefer warps=8 (chunks_per_split divisible by 8) for full CTA width
-            # and parallel 8-warp Top-K finalization.
+            # and parallel 8-warp Top-K finalization on the global-partials path.
             if chunks_per_split >= _MAX_WARPS and chunks_per_split % _MAX_WARPS == 0:
                 best = sk
                 break
@@ -422,6 +542,7 @@ class FusedRouterTopKKernel:
         has_valid_tokens: bool = False,
         bias_is_bf16: bool = False,
         use_pdl: bool = True,
+        use_dsmem: bool = False,
     ):
         self.hidden = int(hidden)
         self.experts = int(experts)
@@ -451,16 +572,20 @@ class FusedRouterTopKKernel:
             raise ValueError(
                 f"split_k={self.split_k} must divide hidden//64={total_chunks}"
             )
+        self.use_dsmem = bool(use_dsmem)
+        if self.use_dsmem and self.split_k not in SM120_DSMEM_CLUSTER_SIZES:
+            raise ValueError(
+                f"DSMEM cluster split-K requires split_k in {SM120_DSMEM_CLUSTER_SIZES}, got {self.split_k}"
+            )
         self.chunks_per_split = total_chunks // self.split_k
-        self.warps = min(_MAX_WARPS, self.chunks_per_split)
-        while self.chunks_per_split % self.warps != 0:
-            self.warps -= 1
+        self.warps = _select_warps(self.chunks_per_split, use_dsmem=self.use_dsmem)
         self.chunks_per_warp = self.chunks_per_split // self.warps
         self.prefetch_chunks = min(2, self.chunks_per_warp)
         self.n_blocks = (self.experts + 15) // 16
         self.total_ctas = self.n_blocks * self.split_k
         self.max_m_tiles = (self.max_rows + 7) // 8
         self.experts_per_lane = (self.experts + 31) // 32
+        self.multi_cta_final = self.use_dsmem and (self.max_rows > self.warps)
         self.score_func = str(score_func)
         self.renormalize = bool(renormalize)
         self.has_correction_bias = bool(has_correction_bias)
@@ -473,7 +598,7 @@ class FusedRouterTopKKernel:
         class SharedStorage:
             pass
 
-        SharedStorage.__annotations__ = {
+        annotations = {
             "partials": cute.struct.Align[
                 cute.struct.MemRange[
                     Float32, self.warps * _LANES * 4 * self.max_m_tiles
@@ -482,6 +607,12 @@ class FusedRouterTopKKernel:
             ],
             "is_last": cute.struct.Align[cute.struct.MemRange[Int32, 1], 4],
         }
+        if self.use_dsmem:
+            annotations["reduced"] = cute.struct.Align[
+                cute.struct.MemRange[Float32, self.max_rows * 16],
+                16,
+            ]
+        SharedStorage.__annotations__ = annotations
         return cute.struct(SharedStorage)
 
     @cute.jit
@@ -503,7 +634,7 @@ class FusedRouterTopKKernel:
         rows: Int32,
         stream: cuda.CUstream,
     ):
-        self.kernel(
+        launch_call = self.kernel(
             x_ptr,
             weight_ptr,
             partials_ptr,
@@ -522,12 +653,22 @@ class FusedRouterTopKKernel:
             _flat(num_valid_tokens_ptr),
             routed_scaling_factor,
             rows,
-        ).launch(
-            grid=(self.n_blocks, self.split_k, 1),
-            block=(self.warps * _LANES, 1, 1),
-            stream=stream,
-            use_pdl=self.use_pdl,
         )
+        if cutlass.const_expr(self.use_dsmem):
+            launch_call.launch(
+                grid=(self.n_blocks, self.split_k, 1),
+                block=(self.warps * _LANES, 1, 1),
+                cluster=(1, self.split_k, 1),
+                stream=stream,
+                use_pdl=self.use_pdl,
+            )
+        else:
+            launch_call.launch(
+                grid=(self.n_blocks, self.split_k, 1),
+                block=(self.warps * _LANES, 1, 1),
+                stream=stream,
+                use_pdl=self.use_pdl,
+            )
 
     @cute.jit
     def _mma_chunk_64(
@@ -698,14 +839,17 @@ class FusedRouterTopKKernel:
                     smem_partials[w_base + local_r * Int32(16) + local_e] = acc[mt, e]
         cute.arch.sync_threads()
 
-        # Stage 3 & 4: Two-level split-K reduction + deadlock-free last-CTA election.
-        # Level 1 (per n_tile): only split_k CTAs contend on counters[n_tile]; the last
-        # k_split CTA for each n_tile reduces its 16 experts across split_k IN PARALLEL
-        # into router_logits[row, feature].
-        # Level 2 (across n_blocks): only n_blocks CTAs (24 instead of 120) contend on
-        # counters[n_blocks]; the single last CTA reads finalized router_logits once.
+        # Stage 3 & 4: Split-K reduction + deadlock-free last-CTA election.
+        # - split_k == 1: write router_logits directly from SMEM, single n_blocks atomic.
+        # - use_dsmem: SM120 hardware cluster=(1, split_k, 1) DSMEM reduction with zero
+        #   global partials and a single n_blocks atomic on k_split == 0. When
+        #   multi_cta_final holds (max_rows > warps), CTA 0 broadcasts election to peer
+        #   CTAs so all split_k * warps warps execute Stage 5 Top-K in one parallel wave.
+        # - fallback split_k > 1: two-level global partials reduction.
         counter_base = Int64(counter_ptr.toint())
+        logits_base_i64 = Int64(router_logits_ptr.toint())
         total_elems = rows * Int32(16)
+        vec4_e = (self.experts % 4 == 0) and (self.experts_per_lane % 4 == 0)
         if cutlass.const_expr(self.split_k == 1):
             elem = tid
             while elem < total_elems:
@@ -738,6 +882,104 @@ class FusedRouterTopKKernel:
                 else:
                     is_last[0] = Int32(0)
             cute.arch.sync_threads()
+        elif cutlass.const_expr(self.use_dsmem):
+            smem_reduced = storage.reduced.get_tensor(
+                cute.make_layout((self.max_rows * 16,))
+            )
+            elem = tid
+            while elem < total_elems:
+                r_idx = elem >> Int32(4)
+                local_e = elem & Int32(15)
+                mt_idx = r_idx >> Int32(3)
+                lr_idx = r_idx & Int32(7)
+                s_off = (
+                    (mt_idx * Int32(self.warps)) * Int32(128)
+                    + lr_idx * Int32(16)
+                    + local_e
+                )
+                total = Float32(0.0)
+                for w in cutlass.range_constexpr(self.warps):
+                    total = total + smem_partials[s_off + Int32(w * 128)]
+                smem_reduced[elem] = total
+                elem = elem + Int32(self.warps * _LANES)
+            if tid == Int32(0):
+                is_last[0] = Int32(0)
+            cute.arch.sync_threads()
+            cute.arch.cluster_arrive()
+            cute.arch.cluster_wait()
+
+            reduced_smem_addr = shared_ptr_to_u32(storage.reduced.data_ptr())
+            is_last_smem_addr = shared_ptr_to_u32(storage.is_last.data_ptr())
+            if Int32(k_split) == Int32(0):
+                total_vecs = rows * Int32(4)
+                vec_idx = tid
+                while vec_idx < total_vecs:
+                    r_idx = vec_idx >> Int32(2)
+                    local_e4 = (vec_idx & Int32(3)) * Int32(4)
+                    feat = first_e + local_e4
+                    dsm_off = reduced_smem_addr + vec_idx * Int32(16)
+                    s0 = Float32(0.0)
+                    s1 = Float32(0.0)
+                    s2 = Float32(0.0)
+                    s3 = Float32(0.0)
+                    for sp in cutlass.range_constexpr(self.split_k):
+                        v0, v1, v2, v3 = ld_dsm_v4_f32(dsm_off, Int32(sp))
+                        s0 = s0 + v0
+                        s1 = s1 + v1
+                        s2 = s2 + v2
+                        s3 = s3 + v3
+                    if cutlass.const_expr(vec4_e):
+                        if feat < Int32(self.experts):
+                            st_global_v4_f32(
+                                logits_base_i64
+                                + (Int64(r_idx) * Int64(self.experts) + Int64(feat))
+                                * Int64(4),
+                                s0,
+                                s1,
+                                s2,
+                                s3,
+                            )
+                    else:
+                        row_off = Int64(r_idx) * Int64(self.experts)
+                        if feat < Int32(self.experts):
+                            router_logits[row_off + Int64(feat)] = s0
+                        if feat + Int32(1) < Int32(self.experts):
+                            router_logits[row_off + Int64(feat + Int32(1))] = s1
+                        if feat + Int32(2) < Int32(self.experts):
+                            router_logits[row_off + Int64(feat + Int32(2))] = s2
+                        if feat + Int32(3) < Int32(self.experts):
+                            router_logits[row_off + Int64(feat + Int32(3))] = s3
+                    vec_idx = vec_idx + Int32(self.warps * _LANES)
+                if cutlass.const_expr(self.multi_cta_final):
+                    _fence_acq_rel_gpu()
+                    cute.arch.sync_threads()
+                    if tid == Int32(0):
+                        final_addr = counter_base + Int64(self.n_blocks) * Int64(4)
+                        prev_n = _atomic_add_acq_rel_gpu_i32(final_addr, Int32(1))
+                        win = Int32(0)
+                        if prev_n == Int32(self.n_blocks - 1):
+                            _st_relaxed_gpu_i32(final_addr, Int32(0))
+                            win = Int32(1)
+                        is_last[0] = win
+                        for peer in cutlass.range_constexpr(1, self.split_k):
+                            _st_dsm_i32(is_last_smem_addr, Int32(peer), win)
+            cute.arch.cluster_arrive()
+            cute.arch.cluster_wait()
+            if cutlass.const_expr(not self.multi_cta_final):
+                if Int32(k_split) == Int32(0):
+                    _fence_acq_rel_gpu()
+                    cute.arch.sync_threads()
+                    if tid == Int32(0):
+                        final_addr = counter_base + Int64(self.n_blocks) * Int64(4)
+                        prev_n = _atomic_add_acq_rel_gpu_i32(final_addr, Int32(1))
+                        if prev_n == Int32(self.n_blocks - 1):
+                            _st_relaxed_gpu_i32(final_addr, Int32(0))
+                            is_last[0] = Int32(1)
+                        else:
+                            is_last[0] = Int32(0)
+                    cute.arch.sync_threads()
+            else:
+                cute.arch.sync_threads()
         else:
             tile_partials_base = (
                 Int64(n_tile) * Int64(self.split_k) * Int64(rows) * Int64(16)
@@ -811,21 +1053,31 @@ class FusedRouterTopKKernel:
                         is_last[0] = Int32(0)
                 cute.arch.sync_threads()
 
-        # Stage 5: Single final CTA reads finalized router_logits once (12 L2 hits/lane)
-        # across warps in parallel & computes Top-K.
+        # Stage 5: Final CTA (or full winning cluster when multi_cta_final) reads
+        # finalized router_logits from L2 across warps in parallel and computes
+        # IEEE-754 descending-ID tie-broken Top-K matching routing.route_topk.
         is_final = (
             is_last[0] == Int32(1)
-            if cutlass.const_expr(self.split_k == 1)
+            if cutlass.const_expr(self.split_k == 1 or self.use_dsmem)
             else is_last[0] == Int32(2)
         )
         if is_final:
             _fence_acq_rel_gpu()
-            logits_base = Int64(router_logits_ptr.toint())
+            logits_base = logits_base_i64
             valid_rows = rows
             if cutlass.const_expr(self.has_valid_tokens):
                 valid_rows = Int32(num_valid_tokens[Int64(0)])
 
-            row = warp
+            row = (
+                Int32(k_split) * Int32(self.warps) + warp
+                if cutlass.const_expr(self.multi_cta_final)
+                else warp
+            )
+            row_step = (
+                Int32(self.split_k * self.warps)
+                if cutlass.const_expr(self.multi_cta_final)
+                else Int32(self.warps)
+            )
             while row < rows:
                 out_row_base = Int64(row) * Int64(self.top_k)
                 if cutlass.const_expr(self.has_valid_tokens) and row >= valid_rows:
@@ -847,9 +1099,6 @@ class FusedRouterTopKKernel:
                     # via 128-bit ld.global.cg.v4.f32 (3 loads instead of 12 for E=384!).
                     row_logit_base = Int64(row) * Int64(self.experts)
                     row_max = Float32(-Float32.inf)
-                    vec4_e = (self.experts % 4 == 0) and (
-                        self.experts_per_lane % 4 == 0
-                    )
                     if cutlass.const_expr(vec4_e):
                         v4_iters = self.experts_per_lane // 4
                         for vi in cutlass.range_constexpr(v4_iters):
@@ -1089,7 +1338,7 @@ class FusedRouterTopKKernel:
                         topk_ids[out_row_base + Int64(lane)] = slot_id
                         topk_weights[out_row_base + Int64(lane)] = w_val
 
-                row = row + Int32(self.warps)
+                row = row + row_step
 
         if cutlass.const_expr(self.use_pdl):
             cute.arch.sync_threads()
@@ -1097,39 +1346,24 @@ class FusedRouterTopKKernel:
 
 
 @program_cache
-def compile_fused_router_topk(
+def _compile_fused_router_topk_cached(
     ordinal: int,
     hidden: int,
     experts: int,
     top_k: int,
-    *,
-    max_rows: int = 16,
-    split_k: int | None = None,
-    score_func: str = "sigmoid",
-    renormalize: bool = True,
-    has_correction_bias: bool = True,
-    has_image_bias: bool = False,
-    has_valid_tokens: bool = False,
-    bias_dtype: torch.dtype = torch.float32,
-    use_pdl: bool = True,
+    max_rows: int,
+    eff_split_k: int,
+    score_func: str,
+    renormalize: bool,
+    has_correction_bias: bool,
+    has_image_bias: bool,
+    has_valid_tokens: bool,
+    bias_dtype: torch.dtype,
+    use_pdl: bool,
+    eff_use_dsmem: bool,
 ):
-    """Compile and cache a single-launch SM120 ``FusedRouterTopKKernel`` runner."""
-    hidden = int(hidden)
-    experts = int(experts)
-    top_k = int(top_k)
-    max_rows = int(max_rows)
-    if bias_dtype not in (torch.float32, torch.bfloat16):
-        raise ValueError(
-            f"correction bias dtype must be float32 or bfloat16, got {bias_dtype}"
-        )
     bias_is_bf16 = bias_dtype == torch.bfloat16
     bias_cute_dt = BFloat16 if bias_is_bf16 else Float32
-    if split_k is None:
-        sm_count = int(get_active_sm_count(ordinal))
-        eff_split_k = fused_router_topk_split_k(hidden, experts, sm_count)
-    else:
-        eff_split_k = int(split_k)
-
     kernel = FusedRouterTopKKernel(
         hidden,
         experts,
@@ -1143,6 +1377,7 @@ def compile_fused_router_topk(
         has_valid_tokens=has_valid_tokens,
         bias_is_bf16=bias_is_bf16,
         use_pdl=use_pdl,
+        use_dsmem=eff_use_dsmem,
     )
     logits_align = 16 if (experts % 4 == 0 and kernel.experts_per_lane % 4 == 0) else 4
     fake = (
@@ -1174,13 +1409,14 @@ def compile_fused_router_topk(
         bool(has_valid_tokens),
         "bf16" if bias_is_bf16 else "fp32",
         bool(use_pdl),
+        bool(eff_use_dsmem),
     )
     with torch.cuda.device(ordinal):
         raw = b12x_compile(
             kernel,
             *fake,
             current_cuda_stream(),
-            compile_spec=KernelCompileSpec.from_key("moe.fused_router_topk", 8, key),
+            compile_spec=KernelCompileSpec.from_key("moe.fused_router_topk", 9, key),
         )
 
     def _validate_tensor(
@@ -1241,7 +1477,9 @@ def compile_fused_router_topk(
             weight, "weight", (torch.bfloat16,), align=16, min_numel=experts * hidden
         )
         min_partials = (
-            kernel.n_blocks * eff_split_k * rows * 16 if eff_split_k > 1 else 0
+            kernel.n_blocks * eff_split_k * rows * 16
+            if (eff_split_k > 1 and not eff_use_dsmem)
+            else 0
         )
         _validate_tensor(
             partials, "partials", (torch.float32,), align=16, min_numel=min_partials
@@ -1414,7 +1652,146 @@ def compile_fused_router_topk(
     run.split_k = eff_split_k
     run.n_blocks = kernel.n_blocks
     run.total_ctas = kernel.total_ctas
+    run.use_dsmem = eff_use_dsmem
     return attach_programs(run, raw)
+
+
+def compile_fused_router_topk(
+    ordinal: int,
+    hidden: int,
+    experts: int,
+    top_k: int,
+    *,
+    max_rows: int = 16,
+    split_k: int | None = None,
+    score_func: str = "sigmoid",
+    renormalize: bool = True,
+    has_correction_bias: bool = True,
+    has_image_bias: bool = False,
+    has_valid_tokens: bool = False,
+    bias_dtype: torch.dtype = torch.float32,
+    use_pdl: bool = True,
+    use_dsmem: bool | None = None,
+):
+    """Compile and cache a single-launch SM120 ``FusedRouterTopKKernel`` runner."""
+    hidden = int(hidden)
+    experts = int(experts)
+    top_k = int(top_k)
+    max_rows = int(max_rows)
+    score_func = str(score_func)
+    renormalize = bool(renormalize)
+    has_correction_bias = bool(has_correction_bias)
+    has_image_bias = bool(has_image_bias)
+    has_valid_tokens = bool(has_valid_tokens)
+    use_pdl = bool(use_pdl)
+    if bias_dtype not in (torch.float32, torch.bfloat16):
+        raise ValueError(
+            f"correction bias dtype must be float32 or bfloat16, got {bias_dtype}"
+        )
+    sm_count = int(get_active_sm_count(ordinal)) if split_k is None else 0
+    auto_dsmem = use_dsmem is None
+    if split_k is None:
+        if use_dsmem is False:
+            eff_split_k = fused_router_topk_split_k(
+                hidden, experts, sm_count, allow_dsmem=False
+            )
+            eff_use_dsmem = False
+        elif use_dsmem is True:
+            eff_split_k = fused_router_topk_split_k(
+                hidden, experts, sm_count, allow_dsmem=True
+            )
+            eff_use_dsmem = True
+        else:
+            cand_sk = fused_router_topk_split_k(
+                hidden, experts, sm_count, allow_dsmem=True
+            )
+            if _fused_router_auto_dsmem(ordinal, hidden, experts, max_rows, cand_sk):
+                eff_split_k = cand_sk
+                eff_use_dsmem = True
+            else:
+                eff_split_k = fused_router_topk_split_k(
+                    hidden, experts, sm_count, allow_dsmem=False
+                )
+                eff_use_dsmem = False
+    else:
+        eff_split_k = int(split_k)
+        if auto_dsmem:
+            eff_use_dsmem = _fused_router_auto_dsmem(
+                ordinal, hidden, experts, max_rows, eff_split_k
+            )
+        else:
+            eff_use_dsmem = bool(use_dsmem)
+
+    if (
+        eff_use_dsmem
+        and not auto_dsmem
+        and not sm120_dsmem_cluster_feasible(ordinal, num_splits=eff_split_k)
+    ):
+        raise ValueError(
+            f"DSMEM cluster split-K (split_k={eff_split_k}) is not supported on device {ordinal} / active stream context"
+        )
+
+    launcher = _compile_fused_router_topk_cached(
+        ordinal,
+        hidden,
+        experts,
+        top_k,
+        max_rows,
+        eff_split_k,
+        score_func,
+        renormalize,
+        has_correction_bias,
+        has_image_bias,
+        has_valid_tokens,
+        bias_dtype,
+        use_pdl,
+        eff_use_dsmem,
+    )
+    if eff_use_dsmem:
+        n_blocks = (experts + 15) // 16
+        warps = _select_warps((hidden // _CHUNK_K) // eff_split_k, use_dsmem=True)
+        if not validate_launcher_dsmem_cluster(
+            launcher,
+            grid_x=n_blocks,
+            cluster_size=eff_split_k,
+            threads_per_block=warps * _LANES,
+            dynamic_smem_bytes=_fused_router_dsmem_smem_bytes(warps, max_rows),
+            require_single_wave=auto_dsmem
+            and sm120_dsmem_auto_requires_single_wave(ordinal),
+            ordinal=ordinal,
+        ):
+            if auto_dsmem:
+                fallback_split_k = (
+                    fused_router_topk_split_k(
+                        hidden, experts, sm_count, allow_dsmem=False
+                    )
+                    if split_k is None
+                    else eff_split_k
+                )
+                return _compile_fused_router_topk_cached(
+                    ordinal,
+                    hidden,
+                    experts,
+                    top_k,
+                    max_rows,
+                    fallback_split_k,
+                    score_func,
+                    renormalize,
+                    has_correction_bias,
+                    has_image_bias,
+                    has_valid_tokens,
+                    bias_dtype,
+                    use_pdl,
+                    False,
+                )
+            raise RuntimeError(
+                f"Compiled FusedRouterTopKKernel cannot launch cluster_size={eff_split_k} on device {ordinal}"
+            )
+    return launcher
+
+
+compile_fused_router_topk.cache_clear = _compile_fused_router_topk_cached.cache_clear
+compile_fused_router_topk.cache_info = _compile_fused_router_topk_cached.cache_info
 
 
 __all__ = [

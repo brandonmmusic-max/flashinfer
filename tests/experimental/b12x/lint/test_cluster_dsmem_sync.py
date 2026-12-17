@@ -58,6 +58,7 @@ DSMEM_LOAD_PREFIXES = ("ld_dsm", "_ld_dsm")
 DSMEM_WRITE_OR_MAP_NAMES = frozenset(
     {
         "_st_cluster",
+        "_st_dsm_i32",
         "st_cluster",
         "store_shared_remote",
         "set_block_rank",
