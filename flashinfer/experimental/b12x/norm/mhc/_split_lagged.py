@@ -1833,8 +1833,44 @@ def _sinkhorn_4x4_lane0(
         comb[cbase + Int64(15)] = m33
 
 
+@cute.jit
+def _sinkhorn_4x4_warp_parallel(
+    row_idx: Int32,
+    lane: Int32,
+    value: Float32,
+    inv: Float32,
+    scale: cute.Tensor,
+    bias: cute.Tensor,
+    comb: cute.Tensor,
+    hc_eps: Float32,
+    sinkhorn_iters: cutlass.Constexpr,
+) -> None:
+    """16-lane warp-parallel 4x4 Sinkhorn.
+
+    Avoids scalar SFU contention whenever more than 4 Sinkhorn warps execute
+    concurrently per SM (ReadOnlyFnFusedM18 at M=5..8 and wide-M _SplitFinalize
+    with num_warps < 16).
+    """
+    cvalue = Float32(cute.arch.shuffle_sync(value, lane + Int32(9)))
+    if lane < Int32(16):
+        cvalue = cvalue * inv * Float32(scale[2]) + Float32(bias[lane + Int32(8)])
+    rowmax = _warp_quad_allreduce_max(cvalue)
+    cvalue = cute.math.exp(cvalue - rowmax, fastmath=True)
+    rowsum = _warp_quad_allreduce_sum(cvalue)
+    cvalue = cvalue * cute.arch.rcp_approx(rowsum) + hc_eps
+    colsum = _warp_column4_allreduce_sum(cvalue) + hc_eps
+    cvalue = cvalue * cute.arch.rcp_approx(colsum)
+    for _ in cutlass.range_constexpr(sinkhorn_iters - 1):
+        rowsum = _warp_quad_allreduce_sum(cvalue) + hc_eps
+        cvalue = cvalue * cute.arch.rcp_approx(rowsum)
+        colsum = _warp_column4_allreduce_sum(cvalue) + hc_eps
+        cvalue = cvalue * cute.arch.rcp_approx(colsum)
+    if lane < Int32(16):
+        comb[Int64(row_idx) * Int64(16) + Int64(lane)] = cvalue
+
+
 class _SplitFinalize:
-    """Reduce split-K partials and run register-only 4x4 Sinkhorn to produce (pre_out, post_out, comb_out)."""
+    """Reduce split-K partials and run 4x4 Sinkhorn to produce (pre_out, post_out, comb_out)."""
 
     def __init__(
         self,
@@ -1847,6 +1883,7 @@ class _SplitFinalize:
         use_pdl: bool = True,
         num_splits: int | None = None,
         has_done_flag: bool = False,
+        use_lane0_sinkhorn: bool | None = None,
     ):
         self.hidden = int(hidden)
         self.rms_eps = float(rms_eps)
@@ -1866,6 +1903,17 @@ class _SplitFinalize:
                 self.num_warps = candidate_warps
                 break
         self.splits_per_warp = self.splits // self.num_warps
+        # Lane-0 register Sinkhorn avoids warp-shuffle stalls when at most 4
+        # Sinkhorn warps can co-reside per SM (num_warps >= 16 caps residency
+        # at 1536 // 512 = 3 CTAs/SM). Smaller CTA blocks (e.g. num_warps == 8
+        # on 48-SM GPUs) can co-reside up to 6 CTAs/SM and become SFU-bound at
+        # large M, so they default to 16-lane warp-parallel Sinkhorn unless the
+        # caller bounds M (such as raw_finalize_m8 for M <= 8).
+        self.use_lane0_sinkhorn = (
+            self.num_warps >= 16
+            if use_lane0_sinkhorn is None
+            else bool(use_lane0_sinkhorn)
+        )
 
     @cute.jit
     def __call__(
@@ -1965,17 +2013,30 @@ class _SplitFinalize:
                         fastmath=True,
                     )
                 )
-            _sinkhorn_4x4_lane0(
-                row,
-                lane,
-                value,
-                inv,
-                scale,
-                bias,
-                comb,
-                Float32(self.hc_eps),
-                self.sinkhorn_iters,
-            )
+            if cutlass.const_expr(self.use_lane0_sinkhorn):
+                _sinkhorn_4x4_lane0(
+                    row,
+                    lane,
+                    value,
+                    inv,
+                    scale,
+                    bias,
+                    comb,
+                    Float32(self.hc_eps),
+                    self.sinkhorn_iters,
+                )
+            else:
+                _sinkhorn_4x4_warp_parallel(
+                    row,
+                    lane,
+                    value,
+                    inv,
+                    scale,
+                    bias,
+                    comb,
+                    Float32(self.hc_eps),
+                    self.sinkhorn_iters,
+                )
         if cutlass.const_expr(self.has_done_flag):
             cute.arch.sync_threads()
             if tid == Int32(0):
@@ -2005,8 +2066,9 @@ class ReadOnlyFnFusedM18:
        atomic on caller-owned ``arrive_counter`` (reset to 0 by the last CTA for
        CUDA-graph replay safety), reduces partials via 4-way unrolled L2-coherent
        ``ld.global.cg.f32`` (cooperatively across 8 warps when ``tokens == 1``,
-       or 1 warp per token in parallel for ``2 <= tokens <= 8``), runs register-only
-       4x4 Sinkhorn matching ``_SplitFinalize``, and releases SM120 PDL dependents.
+       or 1 warp per token in parallel for ``2 <= tokens <= 8``), runs 4x4 Sinkhorn
+       (lane-0 register for ``M <= 4``, 16-lane warp-parallel for ``5 <= M <= 8``)
+       matching ``_SplitFinalize``, and releases SM120 PDL dependents.
 
     PDL precondition for ``use_pdl=True, wait_pdl=False``:
     ``wait_pdl=False`` keeps ``use_pdl=True`` on launch while omitting
@@ -2464,24 +2526,17 @@ class ReadOnlyFnFusedM18:
         bias: cute.Tensor,
         comb: cute.Tensor,
     ):
-        # 16-lane warp-parallel Sinkhorn avoids scalar SFU/issue contention when
-        # 5-8 warps execute concurrently across the 4 SM warp schedulers.
-        cvalue = Float32(cute.arch.shuffle_sync(value, lane + Int32(9)))
-        if lane < Int32(16):
-            cvalue = cvalue * inv * Float32(scale[2]) + Float32(bias[lane + Int32(8)])
-        rowmax = _warp_quad_allreduce_max(cvalue)
-        cvalue = cute.math.exp(cvalue - rowmax, fastmath=True)
-        rowsum = _warp_quad_allreduce_sum(cvalue)
-        cvalue = cvalue * cute.arch.rcp_approx(rowsum) + Float32(self.hc_eps)
-        colsum = _warp_column4_allreduce_sum(cvalue) + Float32(self.hc_eps)
-        cvalue = cvalue * cute.arch.rcp_approx(colsum)
-        for _ in cutlass.range_constexpr(self.sinkhorn_iters - 1):
-            rowsum = _warp_quad_allreduce_sum(cvalue) + Float32(self.hc_eps)
-            cvalue = cvalue * cute.arch.rcp_approx(rowsum)
-            colsum = _warp_column4_allreduce_sum(cvalue) + Float32(self.hc_eps)
-            cvalue = cvalue * cute.arch.rcp_approx(colsum)
-        if lane < Int32(16):
-            comb[Int64(row_fin) * Int64(16) + Int64(lane)] = cvalue
+        _sinkhorn_4x4_warp_parallel(
+            row_fin,
+            lane,
+            value,
+            inv,
+            scale,
+            bias,
+            comb,
+            Float32(self.hc_eps),
+            self.sinkhorn_iters,
+        )
 
     @cute.jit
     def _finalize_row_warp(
@@ -2959,6 +3014,7 @@ def compile_readonly_fn_sinkhorn(
     raw_finalize_m8 = None
     raw_finalize_wide = None
     raw_fused_m18 = None
+    m8_fin = None
     programs = []
     with torch.cuda.device(ordinal):
         if need_m8:
@@ -2976,16 +3032,18 @@ def compile_readonly_fn_sinkhorn(
                 ),
             )
             programs.append(raw_partial_m8)
+            m8_fin = _SplitFinalize(
+                hidden,
+                rms_eps,
+                hc_eps,
+                sinkhorn_iters,
+                num_partials=m8_num_partials,
+                use_pdl=wait_pdl,
+                has_done_flag=has_done_flag,
+                use_lane0_sinkhorn=True,
+            )
             raw_finalize_m8 = b12x_compile(
-                _SplitFinalize(
-                    hidden,
-                    rms_eps,
-                    hc_eps,
-                    sinkhorn_iters,
-                    num_partials=m8_num_partials,
-                    use_pdl=wait_pdl,
-                    has_done_flag=has_done_flag,
-                ),
+                m8_fin,
                 *fake_f,
                 Int32(1),
                 current_cuda_stream(),
@@ -3000,6 +3058,7 @@ def compile_readonly_fn_sinkhorn(
                         sinkhorn_iters,
                         wait_pdl,
                         has_done_flag,
+                        m8_fin.use_lane0_sinkhorn,
                     ),
                 ),
             )
@@ -3019,19 +3078,25 @@ def compile_readonly_fn_sinkhorn(
                 ),
             )
             programs.append(raw_partial_wide)
-            if raw_finalize_m8 is not None and m8_num_partials == wide_num_partials:
+            wide_fin = _SplitFinalize(
+                hidden,
+                rms_eps,
+                hc_eps,
+                sinkhorn_iters,
+                num_partials=wide_num_partials,
+                use_pdl=wait_pdl,
+                has_done_flag=has_done_flag,
+            )
+            if (
+                raw_finalize_m8 is not None
+                and m8_fin is not None
+                and m8_num_partials == wide_num_partials
+                and wide_fin.use_lane0_sinkhorn == m8_fin.use_lane0_sinkhorn
+            ):
                 raw_finalize_wide = raw_finalize_m8
             else:
                 raw_finalize_wide = b12x_compile(
-                    _SplitFinalize(
-                        hidden,
-                        rms_eps,
-                        hc_eps,
-                        sinkhorn_iters,
-                        num_partials=wide_num_partials,
-                        use_pdl=wait_pdl,
-                        has_done_flag=has_done_flag,
-                    ),
+                    wide_fin,
                     *fake_f,
                     Int32(1),
                     current_cuda_stream(),
@@ -3046,6 +3111,7 @@ def compile_readonly_fn_sinkhorn(
                             sinkhorn_iters,
                             wait_pdl,
                             has_done_flag,
+                            wide_fin.use_lane0_sinkhorn,
                         ),
                     ),
                 )

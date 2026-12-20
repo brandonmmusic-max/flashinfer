@@ -1962,14 +1962,43 @@ def test_cluster_post_y_norm_pdl_launch_dependents_guard_cpu() -> None:
 
 
 def test_sinkhorn_4x4_lane0_shared_helper_and_compile_spec_cpu() -> None:
-    """Both _SplitFinalize and ReadOnlyFnFusedM18 share _sinkhorn_4x4_lane0 with
-    convergent warp shuffles before lane-0 gating, compile-time tokens=None pruning
-    in _finalize_row_warp, and bumped compile specs."""
+    """Both _SplitFinalize and ReadOnlyFnFusedM18 share _sinkhorn_4x4_lane0 and
+    _sinkhorn_4x4_warp_parallel with convergent warp shuffles before lane-0 gating,
+    compile-time Sinkhorn selection on _SplitFinalize (defaulting to num_warps >= 16),
+    compile-time tokens=None pruning in _finalize_row_warp, and bumped compile specs."""
     import ast
-    import inspect
-    import textwrap
+    from pathlib import Path
 
     from b12x.norm.mhc import _split_lagged as sl
+
+    # Parse source directly from disk so AST and decorator checks remain stable
+    # even after CuTe-DSL wraps or mutates @cute.jit/@cute.kernel methods during
+    # earlier GPU tests in the same pytest session.
+    module_tree = ast.parse(Path(sl.__file__).read_text(encoding="utf-8"))
+
+    def _find_top_fn(name: str) -> ast.FunctionDef:
+        matches = [
+            node
+            for node in module_tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == name
+        ]
+        assert len(matches) == 1
+        return matches[0]
+
+    def _find_method(cls_name: str, method_name: str) -> ast.FunctionDef:
+        cls_matches = [
+            node
+            for node in module_tree.body
+            if isinstance(node, ast.ClassDef) and node.name == cls_name
+        ]
+        assert len(cls_matches) == 1
+        method_matches = [
+            node
+            for node in cls_matches[0].body
+            if isinstance(node, ast.FunctionDef) and node.name == method_name
+        ]
+        assert len(method_matches) == 1
+        return method_matches[0]
 
     def _called_names(stmts: list[ast.stmt]) -> set[str]:
         names: set[str] = set()
@@ -1979,9 +2008,8 @@ def test_sinkhorn_4x4_lane0_shared_helper_and_compile_spec_cpu() -> None:
                     names.add(ast.unparse(node.func))
         return names
 
-    helper_tree = ast.parse(textwrap.dedent(inspect.getsource(sl._sinkhorn_4x4_lane0)))
-    helper_fn = helper_tree.body[0]
-    assert isinstance(helper_fn, ast.FunctionDef)
+    helper_fn = _find_top_fn("_sinkhorn_4x4_lane0")
+    assert any(ast.unparse(dec) == "cute.jit" for dec in helper_fn.decorator_list)
     shuffle_lines: list[int] = []
     lane0_if_lines: list[int] = []
     for node in ast.walk(helper_fn):
@@ -1997,27 +2025,38 @@ def test_sinkhorn_4x4_lane0_shared_helper_and_compile_spec_cpu() -> None:
     assert len(lane0_if_lines) == 1
     assert max(shuffle_lines) < lane0_if_lines[0]
 
-    split_finalize_fn = ast.parse(
-        textwrap.dedent(inspect.getsource(sl._SplitFinalize.kernel))
-    ).body[0]
-    assert isinstance(split_finalize_fn, ast.FunctionDef)
-    assert "_sinkhorn_4x4_lane0" in _called_names(split_finalize_fn.body)
+    warp_helper_fn = _find_top_fn("_sinkhorn_4x4_warp_parallel")
+    assert any(ast.unparse(dec) == "cute.jit" for dec in warp_helper_fn.decorator_list)
 
-    lane0_wrapper_fn = ast.parse(
-        textwrap.dedent(inspect.getsource(sl.ReadOnlyFnFusedM18._sinkhorn_lane0))
-    ).body[0]
-    assert isinstance(lane0_wrapper_fn, ast.FunctionDef)
-    assert any(
-        ast.unparse(dec) == "cute.jit" for dec in lane0_wrapper_fn.decorator_list
+    # _SplitFinalize defaults to lane-0 only when num_warps >= 16 (<= 3 CTAs/SM),
+    # keeping num_warps < 16 wide-M kernels (e.g. 48-SM splits=40) warp-parallel
+    # unless explicitly overridden for bounded M <= 8.
+    fin_188 = sl._SplitFinalize(5120, 1e-20, 1e-6, 20, num_partials=80)
+    assert fin_188.num_warps == 16
+    assert fin_188.use_lane0_sinkhorn is True
+    fin_48 = sl._SplitFinalize(5120, 1e-20, 1e-6, 20, num_partials=40)
+    assert fin_48.num_warps == 8
+    assert fin_48.use_lane0_sinkhorn is False
+    fin_48_m8 = sl._SplitFinalize(
+        5120, 1e-20, 1e-6, 20, num_partials=40, use_lane0_sinkhorn=True
     )
-    lane0_calls = [
+    assert fin_48_m8.num_warps == 8
+    assert fin_48_m8.use_lane0_sinkhorn is True
+
+    split_finalize_fn = _find_method("_SplitFinalize", "kernel")
+    split_lane0_ifs = [
         node
-        for node in ast.walk(lane0_wrapper_fn)
-        if isinstance(node, ast.Call)
-        and ast.unparse(node.func) == "_sinkhorn_4x4_lane0"
+        for node in ast.walk(split_finalize_fn)
+        if isinstance(node, ast.If)
+        and ast.unparse(node.test) == "cutlass.const_expr(self.use_lane0_sinkhorn)"
     ]
-    assert len(lane0_calls) == 1
-    assert [ast.unparse(arg) for arg in lane0_calls[0].args] == [
+    assert len(split_lane0_ifs) == 1
+    assert "_sinkhorn_4x4_lane0" in _called_names(split_lane0_ifs[0].body)
+    assert "_sinkhorn_4x4_warp_parallel" not in _called_names(split_lane0_ifs[0].body)
+    assert "_sinkhorn_4x4_warp_parallel" in _called_names(split_lane0_ifs[0].orelse)
+    assert "_sinkhorn_4x4_lane0" not in _called_names(split_lane0_ifs[0].orelse)
+
+    expected_forward_args = [
         "row_fin",
         "lane",
         "value",
@@ -2028,11 +2067,23 @@ def test_sinkhorn_4x4_lane0_shared_helper_and_compile_spec_cpu() -> None:
         "Float32(self.hc_eps)",
         "self.sinkhorn_iters",
     ]
+    for method_name, target_helper in (
+        ("_sinkhorn_lane0", "_sinkhorn_4x4_lane0"),
+        ("_sinkhorn_warp_parallel", "_sinkhorn_4x4_warp_parallel"),
+    ):
+        wrapper_fn = _find_method("ReadOnlyFnFusedM18", method_name)
+        assert any(ast.unparse(dec) == "cute.jit" for dec in wrapper_fn.decorator_list)
+        helper_calls = [
+            node
+            for node in ast.walk(wrapper_fn)
+            if isinstance(node, ast.Call) and ast.unparse(node.func) == target_helper
+        ]
+        assert len(helper_calls) == 1
+        assert [ast.unparse(arg) for arg in helper_calls[0].args] == (
+            expected_forward_args
+        )
 
-    finalize_fn = ast.parse(
-        textwrap.dedent(inspect.getsource(sl.ReadOnlyFnFusedM18._finalize_row_warp))
-    ).body[0]
-    assert isinstance(finalize_fn, ast.FunctionDef)
+    finalize_fn = _find_method("ReadOnlyFnFusedM18", "_finalize_row_warp")
     finalize_args = [arg.arg for arg in finalize_fn.args.args]
     assert "tokens" in finalize_args
     assert "lane0_only" not in finalize_args
@@ -2057,25 +2108,30 @@ def test_sinkhorn_4x4_lane0_shared_helper_and_compile_spec_cpu() -> None:
     assert "self._sinkhorn_lane0" in _called_names(runtime_if.body)
     assert "self._sinkhorn_warp_parallel" in _called_names(runtime_if.orelse)
 
-    compile_tree = ast.parse(
-        textwrap.dedent(inspect.getsource(sl.compile_readonly_fn_sinkhorn))
-    )
+    compile_fn = _find_top_fn("compile_readonly_fn_sinkhorn")
     split_versions: list[int] = []
+    split_key_lens: list[int] = []
     fused_versions: list[int] = []
-    for node in ast.walk(compile_tree):
+    for node in ast.walk(compile_fn):
         if (
             isinstance(node, ast.Call)
             and ast.unparse(node.func) == "KernelCompileSpec.from_key"
-            and len(node.args) >= 2
+            and len(node.args) >= 3
             and isinstance(node.args[0], ast.Constant)
             and isinstance(node.args[1], ast.Constant)
             and isinstance(node.args[1].value, int)
+            and isinstance(node.args[2], ast.Tuple)
         ):
             if node.args[0].value == "norm.mhc.split_finalize":
                 split_versions.append(node.args[1].value)
+                split_key_lens.append(len(node.args[2].elts))
+                assert ast.unparse(node.args[2].elts[-1]).endswith(
+                    ".use_lane0_sinkhorn"
+                )
             elif node.args[0].value == "norm.mhc.readonly_fn_fused_m18":
                 fused_versions.append(node.args[1].value)
     assert split_versions == [7, 7]
+    assert split_key_lens == [8, 8]
     assert fused_versions == [9]
 
 
