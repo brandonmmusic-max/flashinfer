@@ -304,7 +304,8 @@ def test_sm121_a16_tc_gemv_defaults_and_sm120_preservation():
         wo_b_warps=8,
     )
 
-    # M = 9..24 keeps wo_a_warps=8, wo_b_warps=4, and wo_b_split_k=2 (K_b >= 2048) on SM121; SM120 uses (4, 4).
+    # M = 9..24 keeps wo_a_warps=8, wo_b_warps=4, and wo_b_split_k=2 (K_b >= 2048) on SM121;
+    # non-low-SM SM120 uses decode_tile_n=16, wo_a_split_k=1, wo_a_warps=8, wo_b_warps=4 across M = 9..24.
     for tokens in (9, 12, 16, 20, 24):
         q_mid = inv_q(2, 1024, 5120, tokens)
         assert TUNING.default_config(q_mid, gb10) == WoProjectionConfig(
@@ -320,11 +321,12 @@ def test_sm121_a16_tc_gemv_defaults_and_sm120_preservation():
                 backend="a16_tc_gemv",
                 decode_tile_n=16,
                 wo_a_split_k=1,
-                wo_a_warps=4,
+                wo_a_warps=8,
                 wo_b_warps=4,
             )
 
-    # M = 25..32 keeps decode_tile_n=16 on SM121 (SM120 switches to 32).
+    # M = 25..32 keeps decode_tile_n=16 on SM121 (SM120 switches to 32 with
+    # wo_a_split_k=2, wo_a_warps=8, wo_b_warps=8 when can_split_k2 holds).
     # Low-CTA WO-A (groups * (rank // 16) <= 64) retains wo_a_warps=8; larger grids use 4.
     for tokens in (25, 28, 32):
         q_g1 = inv_q(1, 1024, 5120, tokens)
@@ -348,9 +350,9 @@ def test_sm121_a16_tc_gemv_defaults_and_sm120_preservation():
             assert TUNING.default_config(q_g2, sm120) == WoProjectionConfig(
                 backend="a16_tc_gemv",
                 decode_tile_n=32,
-                wo_a_split_k=1,
-                wo_a_warps=4,
-                wo_b_warps=4,
+                wo_a_split_k=2,
+                wo_a_warps=8,
+                wo_b_warps=8,
             )
 
     # Full boundary sweep: SM121 default is valid and nested in off/default/audit choices.
@@ -375,6 +377,23 @@ def test_sm121_a16_tc_gemv_defaults_and_sm120_preservation():
             assert off_set == {default}
             assert default in def_set
             assert def_set <= audit_set
+
+    # Low-SM SM120 green-context (48 SMs) retains unchanged inv_rope decode defaults.
+    sm120_low_sm = DeviceIdentity("nvidia", (12, 0), 48, "SM120 48-SM Green Context")
+    for tokens in (1, 8, 9, 16, 24, 25, 32):
+        q_low = inv_q(2, 1024, 5120, tokens)
+        warps = 8 if tokens <= 8 else 4
+        expected_low = WoProjectionConfig(
+            backend="a16_tc_gemv",
+            decode_tile_n=32 if tokens >= 25 else 16,
+            wo_a_split_k=1,
+            wo_a_warps=warps,
+            wo_b_warps=warps,
+        )
+        got_low = TUNING.default_config(q_low, sm120_low_sm)
+        assert got_low == expected_low
+        TUNING.validate_config(q_low, got_low, sm120_low_sm)
+        assert got_low in {c for _, c in TUNING.choices(q_low, sm120_low_sm)}
 
 
 def test_sm121_dense_prefill_tuning_defaults_reachability_and_non_sm121_invariance():

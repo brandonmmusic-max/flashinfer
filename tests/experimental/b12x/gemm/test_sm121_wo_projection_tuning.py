@@ -400,8 +400,10 @@ def test_non_sm121_devices_unchanged():
     )
     for dev in (SM120_PRO, SM120_5080):
         cfg = TUNING.default_config(q_pf, dev)
-        assert cfg.wo_a_prefill_variant is None
-        assert cfg.wo_b_prefill_variant is None
+        assert cfg.wo_a_mma_tiler_mn == (128, 256)
+        assert cfg.wo_b_mma_tiler_mn == (128, 256)
+        assert cfg.wo_a_prefill_variant in ("v15_241_sk", "v15_241_dp")
+        assert cfg.wo_b_prefill_variant in ("v15_241_sk", "v15_241_dp")
     # Low-SM SM120 (green-context 48 SMs) must NOT unblock (128, 256).
     cfg_low120 = TUNING.default_config(q_pf, SM120_LOW_SM)
     assert cfg_low120.wo_a_mma_tiler_mn != (128, 256)
