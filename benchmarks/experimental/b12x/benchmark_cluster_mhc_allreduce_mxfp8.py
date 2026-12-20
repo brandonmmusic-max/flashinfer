@@ -520,8 +520,7 @@ def _tp4_ar_worker(
             max_input_bytes=max_bytes,
             max_size=max_bytes,
         )
-        channel_id = "bench:cluster_mhc_allreduce"
-        pool.prepare_channels((channel_id,))
+        capture_idx = 0
         stream = torch.cuda.Stream(device=device)
 
         if rank == 0:
@@ -660,7 +659,13 @@ def _tp4_ar_worker(
                             )
                             torch.cuda.synchronize(device)
 
+                        channel_id = (
+                            f"bench:cluster_mhc_allreduce:{variant}:h{hidden}:m{tokens}"
+                            f":cs{actual_cs}:{capture_idx}"
+                        )
+                        capture_idx += 1
                         dist.barrier()
+                        channel_ckpt = pool.checkpoint_channels()
                         graph = torch.cuda.CUDAGraph()
                         try:
                             with pool.capture(stream, channel_id=channel_id) as channel:
@@ -744,7 +749,9 @@ def _tp4_ar_worker(
                                     f"{transport} | {variant} | {median_us:.3f} |"
                                 )
                         finally:
+                            stream.synchronize()
                             graph.reset()
+                            pool.rollback_channels(channel_ckpt)
     finally:
         if pool is not None:
             pool.close()
