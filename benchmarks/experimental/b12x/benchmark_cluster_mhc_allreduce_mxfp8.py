@@ -28,10 +28,21 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 
-def _git_short_sha() -> str:
+def _git_short_sha(module=None) -> str:
+    cwd: str | None = None
+    target = module
+    if target is None:
+        try:
+            import b12x as target
+        except Exception:
+            target = None
+    mod_file = getattr(target, "__file__", None)
+    if mod_file:
+        cwd = os.path.dirname(os.path.realpath(mod_file))
     try:
         out = subprocess.check_output(
             ["git", "rev-parse", "--short", "HEAD"],
+            cwd=cwd,
             stderr=subprocess.DEVNULL,
             text=True,
         )
@@ -114,6 +125,7 @@ def _bench_single_gpu_graph(
 def _run_post_y_mode(args: argparse.Namespace) -> None:
     from b12x._lib.compile_plan import load_programs
     from b12x._lib.quant.mxfp8_rows import quantize_mxfp8_rows_cute
+    from b12x.norm import mhc
     from b12x.norm.mhc import (
         compile_cluster_post_y_norm,
         split_lagged_cluster_size,
@@ -123,7 +135,7 @@ def _run_post_y_mode(args: argparse.Namespace) -> None:
     ordinal = int(device.index or 0)
     props = torch.cuda.get_device_properties(device)
     print(
-        f"# mode=post_y sha={_git_short_sha()} gpu={props.name!r} "
+        f"# mode=post_y sha={_git_short_sha(mhc)} gpu={props.name!r} "
         f"cc={props.major}.{props.minor} sms={props.multi_processor_count}"
     )
     print(f"# cmd={' '.join(sys.argv)}")
@@ -514,7 +526,7 @@ def _tp4_ar_worker(
 
         if rank == 0:
             print(
-                f"# mode=tp4_ar sha={_git_short_sha()} world_size={world_size} "
+                f"# mode=tp4_ar sha={_git_short_sha(sl)} world_size={world_size} "
                 f"gpu={props.name!r} cc={props.major}.{props.minor} sms={sm_count} "
                 f"supports_dense={supports_dense}"
             )
