@@ -2026,11 +2026,26 @@ def _csf_default_config(query, config, device):
         and query.quant_mode == "w4a8_mx"
         and query.num_tokens >= _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
     )
+    # On SM120 Blackwell GPUs (48 to 128 MiB L2 cache; 128 MiB on RTX PRO 6000
+    # Blackwell), small expert tables (<= 128 experts) fit their expanded UE8M0
+    # scale planes in L2. In high-occupancy split-materialized prefill
+    # (dynamic_tile_m in {64, 128}, routed_rows > 32 * num_experts), per-call
+    # scale expansion is amortized across many rows per expert while avoiding
+    # repeated inline CSF bit-unpack overhead inside the MMA loop.
+    sm120_small_expert_expanded = (
+        device.compute_capability == (12, 0)
+        and query.quant_mode == "w4a8_mx"
+        and query.num_experts <= 128
+        and config.backend == "dynamic"
+        and config.dynamic_tile_m in {64, 128}
+        and query.routed_rows > 32 * query.num_experts
+    )
     if _compact_w4a8_query(query):
         result = replace(
             config,
             csf_inline_scales=bool(
                 not prefill_full_inline_suppressed
+                and not sm120_small_expert_expanded
                 and _csf_inline_eligible(query, config)
                 and (
                     config.backend == "micro"
@@ -2127,6 +2142,7 @@ def _csf_default_config(query, config, device):
         config,
         csf_inline_scales=bool(
             not prefill_full_inline_suppressed
+            and not sm120_small_expert_expanded
             and _csf_inline_eligible(query, config)
             and query.num_tokens >= min_tokens
             and query.routed_rows <= max_rows_per_expert * query.num_experts
