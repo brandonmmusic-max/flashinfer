@@ -4,7 +4,14 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 
+from b12x._lib.utils.split_k_scoring import (
+    SMALL_M_SPLIT_K_MAX_TOKENS,
+    combined_small_m_split_k_penalty_us,
+    effective_tc_gemv_k64_warps,
+    split_k_needs_memset,
+)
 from b12x.preparation import (
+    DeviceIdentity,
     FrozenMapping,
     Knob,
     ParameterBinding,
@@ -15,6 +22,7 @@ from b12x.preparation._efficiency import (
     AutotuneEffort,
     capture_autotune_effort,
 )
+from b12x.preparation.tuning import scoring_physical_sm_count
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1335,6 +1343,70 @@ def _parameters(query, device):
     )
 
 
+def _wo_candidate_score_us(
+    query: WoProjectionQuery,
+    device: DeviceIdentity | None,
+    config: WoProjectionConfig,
+    latency_us: float,
+) -> float:
+    """Adjust small-M (M <= 8) split-K latencies for CUDA-graph capture overhead."""
+    latency = float(latency_us)
+    if query.max_tokens > SMALL_M_SPLIT_K_MAX_TOKENS or config.backend != "a16_tc_gemv":
+        return latency
+    physical_sm = getattr(device, "physical_sm_count", None)
+    if physical_sm is None:
+        physical_sm = scoring_physical_sm_count()
+    max_rows = int(query.max_tokens)
+    max_m_tiles = (max_rows + 7) // 8
+    split_k_launches: list[bool] = []
+    wo_a_sk = int(config.wo_a_split_k or 1)
+    if wo_a_sk > 1:
+        wo_a_blocks = query.groups * ((query.rank + 15) // 16)
+        wo_a_warps = effective_tc_gemv_k64_warps(
+            query.group_width, wo_a_sk, int(config.wo_a_warps or 4)
+        )
+        split_k_launches.append(
+            split_k_needs_memset(
+                split_k=wo_a_sk,
+                explicit_dsmem=config.wo_a_dsmem,
+                n_blocks=wo_a_blocks,
+                n_tiles=1,
+                device=device,
+                physical_sm_count=physical_sm,
+                warps=wo_a_warps,
+                max_rows=max_rows,
+                estimated_regs_per_thread=48 + 10 * max_m_tiles,
+            )
+        )
+    wo_b_sk = int(config.wo_b_split_k or 1)
+    if wo_b_sk > 1:
+        tile_n = int(config.decode_tile_n or 16)
+        n_tiles = max(1, tile_n // 16)
+        wo_b_blocks = (query.hidden + tile_n - 1) // tile_n
+        k_b = query.groups * query.rank
+        active_k_b = min(k_b, ((k_b + 63) // 64) * 64)
+        wo_b_warps = effective_tc_gemv_k64_warps(
+            active_k_b, wo_b_sk, int(config.wo_b_warps or 4)
+        )
+        wo_b_regs = (48 + 14 * max_m_tiles) if n_tiles == 1 else (64 + 24 * max_m_tiles)
+        split_k_launches.append(
+            split_k_needs_memset(
+                split_k=wo_b_sk,
+                explicit_dsmem=config.wo_b_dsmem,
+                n_blocks=wo_b_blocks,
+                n_tiles=n_tiles,
+                device=device,
+                physical_sm_count=physical_sm,
+                warps=wo_b_warps,
+                max_rows=max_rows,
+                estimated_regs_per_thread=wo_b_regs,
+            )
+        )
+    if not split_k_launches:
+        return latency
+    return latency + combined_small_m_split_k_penalty_us(latency, split_k_launches)
+
+
 TUNING = TuningContract(
     component_id="gemm.wo_projection",
     query_schema_version=23,
@@ -1449,6 +1521,7 @@ TUNING = TuningContract(
     candidate_contract_version=18,
     parameters=_parameters,
     materialize=lambda query, device, choice: _decode_wo_config(choice),
+    candidate_score_us=_wo_candidate_score_us,
 )
 
 

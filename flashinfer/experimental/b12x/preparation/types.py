@@ -347,7 +347,11 @@ class TuningCacheRequirement:
 
 @dataclass(frozen=True)
 class TuningRequirement:
-    """One rank's winner from its tuning shard."""
+    """One rank's winner from its tuning shard.
+
+    ``latency_us`` carries the scored ranking metric when the contract
+    configures ``candidate_score_us``, and the raw measured latency otherwise.
+    """
 
     key: str
     ranks: tuple[int, ...]

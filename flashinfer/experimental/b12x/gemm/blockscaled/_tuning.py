@@ -15,7 +15,17 @@ from b12x._lib.quant.block_codec import (
 
 from dataclasses import asdict, dataclass, field, replace
 
-from b12x.preparation import BackendConfig, FrozenMapping, make_fixed_contract
+from b12x.preparation import (
+    BackendConfig,
+    DeviceIdentity,
+    FrozenMapping,
+    make_fixed_contract,
+)
+from b12x._lib.utils.split_k_scoring import (
+    SMALL_M_SPLIT_K_MAX_TOKENS,
+    small_m_split_k_penalty_us,
+    split_k_needs_memset,
+)
 from b12x.preparation._efficiency import (
     AutotuneEffort,
     capture_autotune_effort,
@@ -25,6 +35,7 @@ from b12x.preparation.tuning import (
     ParameterBinding,
     ParameterSpace,
     TuningContract,
+    scoring_physical_sm_count,
 )
 from b12x._lib.dense_gemm.config import (
     PREFILL_128X256_VARIANTS as _PREFILL_128X256_VARIANTS,
@@ -2499,6 +2510,118 @@ def _equivalence(query, device, config):
     }
 
 
+_DSMEM_TC_GEMV_RECIPES = frozenset(("mxfp8", "nvfp4", "mxfp4"))
+
+
+def _blockscaled_candidate_score_us(
+    query: BlockscaledQuery,
+    device: DeviceIdentity | None,
+    config: BlockscaledConfig,
+    latency_us: float,
+) -> float:
+    """Adjust small-M (M <= 8) split-K latencies for CUDA-graph capture overhead."""
+    latency = float(latency_us)
+    if query.num_tokens > SMALL_M_SPLIT_K_MAX_TOKENS:
+        return latency
+    if config.mode == "a16" and config.a16_backend == "tc_gemv":
+        sk = int(config.split_k or 1)
+        if sk <= 1:
+            return latency
+        if query.recipe in _DSMEM_TC_GEMV_RECIPES:
+            tile_n = int(config.tile_n or 16)
+            n_tiles = max(1, tile_n // 16)
+            n_blocks = (query.out_features + tile_n - 1) // tile_n
+            max_rows = int(query.num_tokens)
+            max_m_tiles = (max_rows + 7) // 8
+            if query.recipe == "mxfp8":
+                from ._mxfp8_tc_gemv import (
+                    effective_mxfp8_tc_gemv_warps,
+                    mxfp8_tc_gemv_active_k,
+                )
+
+                active_k = mxfp8_tc_gemv_active_k(
+                    query.in_features, query.padded_in_features
+                )
+                raw_warps = int(config.mma_warps or 8)
+                eff_warps = (
+                    effective_mxfp8_tc_gemv_warps(active_k, sk, raw_warps)
+                    if (active_k // 64) // sk > 0
+                    else max(1, raw_warps)
+                )
+                est_regs = (
+                    (48 + 14 * max_m_tiles) if n_tiles == 1 else (64 + 24 * max_m_tiles)
+                )
+            else:
+                from ._nvfp4_tc_gemv import effective_nvfp4_tc_gemv_warps
+
+                raw_warps = int(config.mma_warps or 4)
+                eff_warps = (
+                    effective_nvfp4_tc_gemv_warps(
+                        query.padded_in_features,
+                        sk,
+                        raw_warps,
+                        tile_n,
+                        max_rows=max_rows,
+                    )
+                    if (int(query.padded_in_features) // 64) // sk > 0
+                    else max(1, raw_warps)
+                )
+                est_regs = (
+                    (56 + 14 * max_m_tiles) if n_tiles == 1 else (72 + 24 * max_m_tiles)
+                )
+            physical_sm = getattr(device, "physical_sm_count", None)
+            if physical_sm is None:
+                physical_sm = scoring_physical_sm_count()
+            needs_memset = split_k_needs_memset(
+                split_k=sk,
+                explicit_dsmem=(
+                    config.tc_gemv_dsmem if query.recipe == "mxfp8" else None
+                ),
+                n_blocks=n_blocks,
+                n_tiles=n_tiles,
+                device=device,
+                physical_sm_count=physical_sm,
+                warps=eff_warps,
+                max_rows=max_rows,
+                estimated_regs_per_thread=est_regs,
+            )
+        else:
+            # Non-DSMEM TC-GEMV codecs (q8_0, nrv2, nrv3) always use
+            # flag-zero memsets and global atomic barriers for split_k > 1
+            # and never consult DSMEM environment overrides.
+            needs_memset = True
+        return latency + small_m_split_k_penalty_us(latency, needs_memset=needs_memset)
+    if config.mode == "quantized":
+        if config.dense_config is not None:
+            dense_sk = int(config.dense_config.get("split_k_slices") or 1)
+        elif query.recipe in ("nvfp4", "mxfp4", "mxfp8"):
+            device_identity = device.identity if hasattr(device, "identity") else device
+            if device_identity is not None:
+                from b12x.gemm._tuning import TUNING as DENSE_TUNING
+
+                inner = quantized_query(query, expected_m=quantized_expected_m(query))
+                dense_sk = int(
+                    DENSE_TUNING.default_config(inner, device_identity).split_k_slices
+                    or 1
+                )
+            else:
+                dense_sk = 1
+        else:
+            dense_sk = 1
+        if dense_sk > 1:
+            return latency + small_m_split_k_penalty_us(latency, needs_memset=True)
+        return latency
+    if config.tile_n == 4:
+        return latency
+    if config.tile_k and config.split_k:
+        _, _, eff_sk = effective_a16_config(query, config)
+    else:
+        eff_sk = int(config.split_k or 1)
+    if eff_sk > 1:
+        return latency + small_m_split_k_penalty_us(latency, needs_memset=True)
+    return latency
+
+
 TUNING = TuningContract(
     component_id="gemm.blockscaled_precision",
     query_schema_version=26,
@@ -2578,6 +2701,7 @@ TUNING = TuningContract(
     ),
     parameters=_tuning_parameters,
     equivalence_key=_equivalence,
+    candidate_score_us=_blockscaled_candidate_score_us,
 )
 
 

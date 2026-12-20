@@ -23,7 +23,7 @@ import time
 import uuid
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
-from functools import cached_property, lru_cache
+from functools import cached_property, lru_cache, partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -61,6 +61,7 @@ from ._ledger import RaceLedger
 from ._race_cache import RaceCache, RaceCheckpoint
 from ._timing import PreparationTiming
 from .device import DetectedDevice, detect_device
+from .tuning import _scoring_physical_sm_count_scope
 from .types import (
     CandidateResourceIneligibleError,
     CollectiveRequirement,
@@ -1883,6 +1884,35 @@ class PreparationJob:
         }
         return digest(identity)
 
+    def _score_candidate(self, obligation, config, latency_us: float) -> float:
+        scorer = obligation.request.plan.contract.candidate_score_us
+        if scorer is None:
+            return float(latency_us)
+        with _scoring_physical_sm_count_scope(self.session.device.physical_sm_count):
+            raw = scorer(
+                obligation.configuration.query,
+                obligation.configuration.device,
+                config,
+                float(latency_us),
+            )
+        if isinstance(raw, bool):
+            raise ValueError(
+                "candidate_score_us must return a finite nonnegative float"
+            )
+        scored = float(raw)
+        if not math.isfinite(scored) or scored < 0:
+            raise ValueError(
+                "candidate_score_us must return a finite nonnegative float"
+            )
+        return scored
+
+    def _score_fns(self, obligation, trials):
+        if obligation.request.plan.contract.candidate_score_us is None:
+            return None
+        return tuple(
+            partial(self._score_candidate, obligation, trial.config) for trial in trials
+        )
+
     def _resolve_selected_assignment(self, plan, configuration, target_config):
         """Recover the tuning-space assignment lowering to ``target_config``."""
         if (
@@ -3141,6 +3171,7 @@ class PreparationJob:
         adaptive_repeats=True,
         adaptive_collective_pair=False,
         repetitions=1,
+        score_fns=None,
     ):
         from ._measurement import _l2_flush_fn, prepare_race_steps, measure_race_steps
 
@@ -3176,6 +3207,7 @@ class PreparationJob:
             if race is None:
                 return None
             self._phase = "autotuning"
+            extra_measure_kwargs = {} if score_fns is None else {"score_fns": score_fns}
             measuring = measure_race_steps(
                 race,
                 device_ordinal=self.session.device.ordinal,
@@ -3194,6 +3226,7 @@ class PreparationJob:
                 sample_exchange=sample_exchange,
                 launch_exchange=launch_exchange,
                 sample_observer=sample_observer,
+                **extra_measure_kwargs,
             )
             response = None
             while sample_exchange is not None or not self.session._stop.is_set():
@@ -3525,15 +3558,22 @@ class PreparationJob:
                     trials,
                     champion=champion is not None,
                     sample_observer=ledger.observer(trials),
+                    score_fns=self._score_fns(obligation, trials),
                 )
                 if measurement is None:
                     return None
-                # Global enumeration order breaks exact timing ties without
+                # Global enumeration order breaks exact scored timing ties without
                 # adding a second policy to the distributed selection.
+                scored_latencies = tuple(
+                    self._score_candidate(obligation, trial.config, latency)
+                    for trial, latency in zip(
+                        trials, measurement.latencies_us, strict=True
+                    )
+                )
                 best = min(
                     range(len(trials)),
                     key=lambda position: (
-                        measurement.latencies_us[position],
+                        scored_latencies[position],
                         trials[position].index,
                     ),
                 )
@@ -3604,7 +3644,10 @@ class PreparationJob:
                     "cooperative launch limits"
                 )
             assignment, config = obligation.candidates[best_index]
-            candidate_index, latency_us = best_index, measurements[best_index]
+            candidate_index = best_index
+            latency_us = self._score_candidate(
+                obligation, config, measurements[best_index]
+            )
             if rank_count > 1:
                 completed = True
                 return TuningRequirement(

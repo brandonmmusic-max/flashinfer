@@ -518,6 +518,7 @@ def measure_race_steps(
     adaptive_collective_pair=False,
     sample_exchange=None,
     launch_exchange=None,
+    score_fns=None,
 ):
     """Balanced comparison; cancellation discards this generator's result.
 
@@ -531,8 +532,14 @@ def measure_race_steps(
     """
     if type(rounds) is not int or rounds <= 0:
         raise ValueError("race rounds must be positive")
+    if score_fns is not None:
+        score_fns = tuple(score_fns)
+        if len(score_fns) != len(prepared.timers):
+            raise ValueError("score_fns length must match candidate timer count")
     requested_rounds = rounds
     if adaptive_collective_pair:
+        if score_fns is not None:
+            raise ValueError("score_fns is not supported with adaptive_collective_pair")
         if len(prepared.timers) != 2 or sample_exchange is None:
             raise ValueError(
                 "adaptive collective measurement requires a coordinated pair"
@@ -648,7 +655,10 @@ def measure_race_steps(
         if adaptive_collective_pair and _collective_pair_separated(values):
             break
         if eliminate:
-            best = [min(series) for series in values]
+            best = [
+                min(series) if score_fns is None else score_fns[index](min(series))
+                for index, series in enumerate(values)
+            ]
             leader = min(best[index] for index in active)
             # A timer outside the leader's margin stops being re-timed and keeps
             # the median of the rounds it completed; the champion at position 0
@@ -662,7 +672,12 @@ def measure_race_steps(
             prepared.active_count = len(active)
         turn += 1
         if eliminate and turn == prepared.planned_rounds:
-            scores = [statistics.median(series) for series in values]
+            scores = [
+                statistics.median(series)
+                if score_fns is None
+                else score_fns[index](statistics.median(series))
+                for index, series in enumerate(values)
+            ]
             minimum = min(scores)
             most_rounds = max(len(series) for series in values)
             if any(
