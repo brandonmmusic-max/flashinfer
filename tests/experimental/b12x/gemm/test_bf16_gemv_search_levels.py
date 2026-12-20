@@ -217,6 +217,10 @@ def test_tensor_core_projection_needs_no_workspace(output_dtype):
 def test_sm121_wide_n_decode_defaults_to_256_simt_threads():
     gb10 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
     rtx = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell")
+    sm120_128 = DeviceIdentity("nvidia", (12, 0), 128, "Synthetic SM120 128SM")
+    sm120_127 = DeviceIdentity("nvidia", (12, 0), 127, "Synthetic SM120 127SM")
+    rtx5080 = DeviceIdentity("nvidia", (12, 0), 84, "RTX 5080")
+    sm103 = DeviceIdentity("nvidia", (10, 3), 148, "NVIDIA B300")
     wide = replace(
         query(),
         max_rows=8,
@@ -227,9 +231,44 @@ def test_sm121_wide_n_decode_defaults_to_256_simt_threads():
     assert TUNING.default_config(wide, gb10) == GemvConfig(
         backend="simt", rows_per_tile=8, block_threads=256
     )
-    assert TUNING.default_config(wide, rtx) == GemvConfig(
+    assert TUNING.default_config(wide, rtx5080) == GemvConfig(
         backend="simt", rows_per_tile=8, block_threads=128
     )
+    assert TUNING.default_config(wide, sm120_127) == GemvConfig(
+        backend="simt", rows_per_tile=8, block_threads=128
+    )
+    assert TUNING.default_config(wide, sm103) == GemvConfig(
+        backend="simt", rows_per_tile=8, block_threads=128
+    )
+    assert TUNING.default_config(wide, None) == GemvConfig(
+        backend="simt", rows_per_tile=8, block_threads=128
+    )
+    for high_sm in (rtx, sm120_128):
+        for out_dtype in ("float32", "bfloat16"):
+            q_wide = replace(wide, output_dtype=out_dtype)
+            assert TUNING.default_config(q_wide, high_sm) == GemvConfig(backend="torch")
+            assert TUNING.default_config(
+                replace(q_wide, max_rows=2), high_sm
+            ) == GemvConfig(backend="torch")
+            assert TUNING.default_config(
+                replace(q_wide, max_rows=1), high_sm
+            ) == GemvConfig(backend="tc", split_k=1)
+    assert TUNING.default_config(replace(wide, max_rows=1), sm120_127) == GemvConfig(
+        backend="simt", rows_per_tile=8, block_threads=128
+    )
+    assert TUNING.default_config(
+        replace(wide, output_dtype="bfloat16", max_rows=1), sm120_127
+    ) == GemvConfig(backend="simt", rows_per_tile=8, block_threads=128)
+    assert TUNING.default_config(replace(wide, max_rows=1), sm103) == GemvConfig(
+        backend="simt", rows_per_tile=8, block_threads=128
+    )
+    wide_lm = replace(wide, out_features=64640)
+    for out_dtype in ("float32", "bfloat16"):
+        for m in (17, 32, 48, 64):
+            cfg_prefill = TUNING.default_config(
+                replace(wide_lm, max_rows=m, output_dtype=out_dtype), rtx
+            )
+            assert cfg_prefill.backend == "prefill"
     narrow = replace(wide, out_features=384)
     assert TUNING.default_config(narrow, gb10) == GemvConfig(backend="tc", split_k=4)
     assert TUNING.default_config(replace(narrow, max_rows=4), gb10) == GemvConfig(
