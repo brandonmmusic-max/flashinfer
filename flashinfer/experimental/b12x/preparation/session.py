@@ -55,6 +55,7 @@ from ._discovery import discovery_key, discovery_record, restore_discovery
 from ._measurement import (
     COLLECTIVE_MAX_ROUNDS,
     DEFAULT_SAMPLES,
+    SURVIVOR_ROUNDS,
     rounds_for_race,
 )
 from ._ledger import RaceLedger
@@ -91,10 +92,11 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("b12x.preparation")
 
-# Races spanning more than three batches run a final matched-clock playoff over
-# at most four finalists ({champion, default, fastest batch winners}) so
-# mid-race thermal/clock drift cannot crown a slower late-batch configuration.
-_PLAYOFF_MIN_BATCHES = 3
+# Local races spanning at least four batches run a matched-clock playoff over
+# at most four finalists (carried champion, measured contract default, fastest
+# batch winners, and fastest remaining measured candidates) so mid-race thermal
+# or clock drift cannot crown a slower late-batch configuration.
+_PLAYOFF_MIN_BATCHES = 4
 _PLAYOFF_MAX_CANDIDATES = 4
 
 
@@ -1408,6 +1410,7 @@ class PreparationJob:
         self._benchmark_closers = []
         self._cache_hits = self._benchmarked = self._overlaps = 0
         self._restored = self._rejected = 0
+        self._ran_playoff = False
         self._all_programs = set()
         self._dependency_programs = {}
         self._coverage = {}
@@ -2692,7 +2695,7 @@ class PreparationJob:
         if (
             not self.session.reclaim_programs_enabled
             or ordinal is None
-            or not self._benchmarked
+            or not (self._benchmarked or self._ran_playoff)
         ):
             return False
         stack_grown = False
@@ -2960,7 +2963,7 @@ class PreparationJob:
         self,
         trials,
         *,
-        champion,
+        champion=False,
         sample_exchange=None,
         launch_exchange=None,
         sample_observer=None,
@@ -2968,6 +2971,7 @@ class PreparationJob:
         adaptive_repeats=True,
         adaptive_collective_pair=False,
         repetitions=1,
+        rounds=None,
     ):
         from ._measurement import _l2_flush_fn, prepare_race_steps, measure_race_steps
 
@@ -3003,13 +3007,16 @@ class PreparationJob:
             if race is None:
                 return None
             self._phase = "autotuning"
+            planned_rounds = rounds_for_race(
+                self.session.rounds,
+                collective=adaptive_collective_pair or sample_exchange is not None,
+            )
+            if rounds is not None:
+                planned_rounds = min(planned_rounds, rounds)
             measuring = measure_race_steps(
                 race,
                 device_ordinal=self.session.device.ordinal,
-                rounds=rounds_for_race(
-                    self.session.rounds,
-                    collective=adaptive_collective_pair or sample_exchange is not None,
-                ),
+                rounds=planned_rounds,
                 compilation_active=lambda: (
                     self.session._pool is not None
                     and self.session._pool.active_compilations
@@ -3066,13 +3073,18 @@ class PreparationJob:
         measurements = {} if checkpoint is None else dict(checkpoint.measurements)
         if not set(measurements).issubset(index for index, _ in local_candidates):
             raise ValueError("race checkpoint contains candidates outside its shard")
+        restored_indices = set(measurements)
         self._restored += len(measurements)
         self._candidates_prepared = len(measurements)
-        restored_batches = (
-            (len(measurements) + self.session.race_batch - 1) // self.session.race_batch
-            if measurements
-            else 0
-        )
+        if checkpoint is None or not measurements:
+            restored_batches = 0
+        elif checkpoint.batches_run is not None:
+            restored_batches = max(0, checkpoint.batches_run)
+        else:
+            restored_batches = (
+                len(measurements) + self.session.race_batch - 1
+            ) // self.session.race_batch
+        playoff_done = False if checkpoint is None else checkpoint.playoff_done
         remaining = [item for item in local_candidates if item[0] not in measurements]
         best_index = None if checkpoint is None else checkpoint.champion
         ledger = RaceLedger(
@@ -3136,7 +3148,30 @@ class PreparationJob:
         min_latencies_us: dict[int, float] = {
             index: float(latency) for index, latency in measurements.items()
         }
-        batch_winners: list[int] = [best_index] if best_index is not None else []
+        batch_winners: list[int] = (
+            []
+            if checkpoint is None
+            else [index for index in checkpoint.batch_winners if index in measurements]
+        )
+        if best_index is not None and best_index not in batch_winners:
+            batch_winners.append(best_index)
+
+        def _ensure_programs(config):
+            cand_programs = obligation.programs[self._payload(obligation, config)]
+            if self._programs_available(cand_programs):
+                return True
+            wait_started = time.perf_counter()
+            try:
+                yield from self._compile(obligation, config, required=True)
+                ready = yield from self._wait_for_programs(
+                    cand_programs,
+                    obligation,
+                    stop_on_cancel=True,
+                    recheck_ready=True,
+                )
+            finally:
+                ledger.add_phase("compile", time.perf_counter() - wait_started)
+            return ready
 
         def _first_ready_pos(prefetched):
             if prefetched:
@@ -3157,21 +3192,8 @@ class PreparationJob:
         try:
             if pending and best_index is not None:
                 assignment, config = obligation.candidates[best_index]
-                champ_programs = obligation.programs[self._payload(obligation, config)]
-                if not self._programs_available(champ_programs):
-                    wait_started = time.perf_counter()
-                    try:
-                        yield from self._compile(obligation, config, required=True)
-                        ready = yield from self._wait_for_programs(
-                            champ_programs,
-                            obligation,
-                            stop_on_cancel=True,
-                            recheck_ready=True,
-                        )
-                    finally:
-                        ledger.add_phase("compile", time.perf_counter() - wait_started)
-                    if not ready:
-                        return None
+                if not (yield from _ensure_programs(config)):
+                    return None
                 if self.session._stop.is_set():
                     return None
                 try:
@@ -3401,7 +3423,14 @@ class PreparationJob:
                 if cache is not None:
                     with self._timing.span("race_checkpoint"):
                         cache.save(
-                            checkpoint_key, RaceCheckpoint(measurements, best_index)
+                            checkpoint_key,
+                            RaceCheckpoint(
+                                measurements,
+                                best_index,
+                                batches_run=restored_batches + batches_run,
+                                playoff_done=False,
+                                batch_winners=tuple(dict.fromkeys(batch_winners)),
+                            ),
                         )
                 self._benchmarked += len(batch)
                 self._overlaps += measurement.overlapped_samples
@@ -3425,10 +3454,11 @@ class PreparationJob:
                     winner=champion.index,
                 )
                 yield from self._pump_pipeline(obligation)
+            total_batches = batches_run + restored_batches
             if (
-                batches_run > 0
-                and (batches_run + restored_batches) > _PLAYOFF_MIN_BATCHES
-                and champion is not None
+                not playoff_done
+                and total_batches >= _PLAYOFF_MIN_BATCHES
+                and best_index is not None
                 and not self.session._stop.is_set()
             ):
                 default_payload = request.plan.contract.config_payload(
@@ -3442,7 +3472,7 @@ class PreparationJob:
                 playoff_limit = min(
                     _PLAYOFF_MAX_CANDIDATES, self.session.race_batch + 1
                 )
-                playoff_indices = [champion.index]
+                playoff_indices = [best_index]
                 if (
                     default_index is not None
                     and default_index in measurements
@@ -3451,75 +3481,119 @@ class PreparationJob:
                 ):
                     playoff_indices.append(default_index)
                 if len(playoff_indices) < playoff_limit:
-                    ranked_winners = sorted(
-                        {
-                            index
-                            for index in batch_winners
-                            if index in min_latencies_us
-                            and index not in playoff_indices
-                        },
-                        key=lambda index: (min_latencies_us[index], index),
-                    )
-                    for index in ranked_winners:
-                        playoff_indices.append(index)
-                        if len(playoff_indices) >= playoff_limit:
-                            break
-                if len(playoff_indices) < playoff_limit:
-                    ranked_other = sorted(
+                    winner_set = set(batch_winners)
+                    ranked = sorted(
                         (
                             index
                             for index in min_latencies_us
                             if index not in playoff_indices
                         ),
-                        key=lambda index: (min_latencies_us[index], index),
+                        key=lambda index: (
+                            0 if index in winner_set else 1,
+                            min_latencies_us[index],
+                            index,
+                        ),
                     )
-                    for index in ranked_other:
-                        playoff_indices.append(index)
-                        if len(playoff_indices) >= playoff_limit:
-                            break
+                    playoff_indices.extend(
+                        ranked[: playoff_limit - len(playoff_indices)]
+                    )
                 if len(playoff_indices) >= 2:
                     self._phase = "preparing candidates"
+                    self._batch_index += 1
+                    self._batch_candidates = 0
+                    self._completed_rounds = self._total_rounds = self._active_count = 0
+                    self._latest_round_us = ()
+                    if champion is None:
+                        assignment, config = obligation.candidates[best_index]
+                        if not (yield from _ensure_programs(config)):
+                            return None
+                        if self.session._stop.is_set():
+                            return None
+                        trial_started = time.perf_counter()
+                        try:
+                            champion = yield from self._trial(
+                                obligation, best_index, assignment, config
+                            )
+                        except _CandidateLaunchRejected:
+                            # A resource-dependent launch rejection can
+                            # invalidate the carried winner. Its eliminated
+                            # competitors must race again.
+                            if cache is not None:
+                                cache.delete(checkpoint_key)
+                            self._restored -= len(measurements)
+                            self._batch_index -= 1
+                            return (yield from self._race(obligation))
+                        if champion is None:
+                            return None
+                        self._ran_playoff = True
+                        ledger.prepared(
+                            champion,
+                            seconds=time.perf_counter() - trial_started,
+                            batch=self._batch_index,
+                            playoff=True,
+                        )
+                        live.append(champion)
+                        self._candidates_prepared -= 1
                     playoff_trials = [champion]
+                    playoff_rejected = 0
                     for index in playoff_indices[1:]:
                         if self.session._stop.is_set():
                             return None
                         assignment, config = obligation.candidates[index]
-                        cand_programs = obligation.programs[
-                            self._payload(obligation, config)
-                        ]
-                        if not self._programs_available(cand_programs):
-                            wait_started = time.perf_counter()
-                            try:
-                                yield from self._compile(
-                                    obligation, config, required=True
-                                )
-                                ready = yield from self._wait_for_programs(
-                                    cand_programs,
-                                    obligation,
-                                    stop_on_cancel=True,
-                                    recheck_ready=True,
-                                )
-                            finally:
-                                ledger.add_phase(
-                                    "compile", time.perf_counter() - wait_started
-                                )
-                            if not ready:
-                                return None
+                        if not (yield from _ensure_programs(config)):
+                            return None
                         if self.session._stop.is_set():
                             return None
+                        trial_started = time.perf_counter()
                         try:
                             trial = yield from self._trial(
                                 obligation, index, assignment, config
                             )
-                        except _CandidateLaunchRejected:
+                        except _CandidateLaunchRejected as error:
+                            playoff_rejected += 1
+                            rejected_count += 1
+                            self._rejected += 1
+                            measurements.pop(index, None)
+                            if index in restored_indices:
+                                restored_indices.discard(index)
+                                self._restored -= 1
+                            else:
+                                self._benchmarked -= 1
+                            self._candidates_prepared = max(
+                                0, self._candidates_prepared - 1
+                            )
+                            ledger.reject(index, config, str(error))
+                            logger.warning(
+                                "Skipping %s playoff candidate %d on rank %d: %r: %s",
+                                request.name,
+                                index,
+                                self.session._tuning_rank,
+                                config,
+                                error,
+                            )
+                            self._timing.record(
+                                "candidate_rejected",
+                                request=request.name,
+                                candidate_index=index,
+                                reason=str(error),
+                                playoff=True,
+                            )
                             continue
                         if trial is None:
                             return None
+                        self._ran_playoff = True
+                        ledger.prepared(
+                            trial,
+                            seconds=time.perf_counter() - trial_started,
+                            batch=self._batch_index,
+                            playoff=True,
+                        )
                         live.append(trial)
                         self._candidates_prepared -= 1
                         playoff_trials.append(trial)
                     if len(playoff_trials) >= 2:
-                        self._batch_index += 1
+                        if self.session._stop.is_set():
+                            return None
                         self._batch_candidates = len(playoff_trials)
                         self._completed_rounds = self._total_rounds = (
                             self._active_count
@@ -3538,9 +3612,11 @@ class PreparationJob:
                         measure_started = time.perf_counter()
                         measurement = yield from self._measure(
                             playoff_trials,
-                            champion=True,
                             eliminate=False,
-                            sample_observer=ledger.observer(playoff_trials),
+                            rounds=SURVIVOR_ROUNDS,
+                            sample_observer=ledger.observer(
+                                playoff_trials, playoff=True
+                            ),
                         )
                         if measurement is None:
                             return None
@@ -3551,21 +3627,6 @@ class PreparationJob:
                                 playoff_trials[position].index,
                             ),
                         )
-                        if default_index is not None:
-                            default_pos = next(
-                                (
-                                    position
-                                    for position, trial in enumerate(playoff_trials)
-                                    if trial.index == default_index
-                                ),
-                                None,
-                            )
-                            if (
-                                default_pos is not None
-                                and measurement.latencies_us[best]
-                                >= measurement.latencies_us[default_pos]
-                            ):
-                                best = default_pos
                         best_index = playoff_trials[best].index
                         measurements.update(
                             (trial.index, float(latency))
@@ -3580,12 +3641,24 @@ class PreparationJob:
                             champion=champion,
                             winner=best_index,
                             seconds=time.perf_counter() - measure_started,
+                            playoff=True,
                         )
                         if cache is not None:
                             with self._timing.span("race_checkpoint"):
                                 cache.save(
                                     checkpoint_key,
-                                    RaceCheckpoint(measurements, best_index),
+                                    RaceCheckpoint(
+                                        measurements,
+                                        best_index,
+                                        batches_run=total_batches,
+                                        playoff_done=(
+                                            playoff_rejected == 0
+                                            and rejected_count == 0
+                                        ),
+                                        batch_winners=tuple(
+                                            dict.fromkeys(batch_winners)
+                                        ),
+                                    ),
                                 )
                         self._overlaps += measurement.overlapped_samples
                         with self._timing.span("trial_release"):
@@ -4145,7 +4218,9 @@ class PreparationJob:
         closers, self._temporaries = self._temporaries, []
         _close_all(reversed(closers))
         del closers
-        if self._benchmarked and self.session.reclaim_programs_enabled:
+        if (
+            self._benchmarked or self._ran_playoff
+        ) and self.session.reclaim_programs_enabled:
             # Losing candidates were launched: their executables are now
             # unreferenced and their local memory growth is undone.
             from b12x._lib.program_cache import reclaim_device_memory

@@ -3545,8 +3545,9 @@ def test_effective_collective_rounds_consistent_across_measurement_collective_le
 def test_matched_clock_playoff_corrects_drift_and_skips_short_races(
     tmp_path, monkeypatch
 ):
-    """Long (>3-batch) races run a matched-clock playoff; short races skip it."""
+    """Races with >=4 batches run a matched-clock playoff; <=3-batch races skip it."""
     from b12x.preparation import _measurement
+    from b12x.tools import tuning_ledger
 
     def make_benchmark():
         return lambda state: PreparedCall(run=lambda: state.value, produce=lambda: None)
@@ -3569,7 +3570,9 @@ def test_matched_clock_playoff_corrects_drift_and_skips_short_races(
             batch_no = len(recorded) + 1
             widths = tuple(call.output // 3 for call in race.calls)
             eliminate = kwargs.get("eliminate", True)
-            recorded.append((widths, eliminate))
+            rounds = kwargs.get("rounds")
+            champion = kwargs.get("champion")
+            recorded.append((widths, eliminate, rounds, champion))
             yield
             return _measurement.RaceMeasurements(
                 tuple(latency_fn(batch_no, w, eliminate) for w in widths),
@@ -3594,13 +3597,15 @@ def test_matched_clock_playoff_corrects_drift_and_skips_short_races(
         )
         assert res.selections["short"].config.width == 2
         assert res.benchmarked_candidates == 6
+        short_record = engine._race_progress_cache().ledger_records()[-1]["record"]
+        assert all(batch["playoff"] is False for batch in short_record["batches"])
     assert len(short_batches) == 3
-    assert all(elim is True for _, elim in short_batches)
+    assert all(elim is True for _, elim, _, _ in short_batches)
 
     # 2. Long race (4 batches, 12 candidates at race_batch=3): simulated
     # mid-race clock drift crowns width=10 after batch 4, then matched-clock
-    # playoff re-races {champion=10, default=3, batch winners 1 and 4} and
-    # restores the truly fastest width=1.
+    # playoff re-races {champion=10, default=3, batch winners 1 and 4} with
+    # bounded SURVIVOR_ROUNDS and restores the truly fastest width=1.
     def drift_latency(batch_no: int, width: int, eliminate: bool) -> float:
         if not eliminate:
             matched = {1: 9.5, 3: 11.5, 4: 10.5, 10: 10.8}
@@ -3628,37 +3633,80 @@ def test_matched_clock_playoff_corrects_drift_and_skips_short_races(
         assert res.selections["drift"].config.width == 1
         assert res.benchmarked_candidates == 12
         assert res.coverage["drift"]["measured_count"] == 12
+        drift_record = engine._race_progress_cache().ledger_records()[-1]["record"]
+        assert [batch["playoff"] for batch in drift_record["batches"]] == [
+            False,
+            False,
+            False,
+            False,
+            True,
+        ]
+        assert (
+            tuning_ledger.analyze(drift_record)["winner_index"]
+            == (drift_record["champion"]["index"])
+        )
     assert len(drift_batches) == 5
-    assert all(elim is True for _, elim in drift_batches[:4])
-    playoff_widths, playoff_elim = drift_batches[4]
+    assert all(elim is True for _, elim, _, _ in drift_batches[:4])
+    playoff_widths, playoff_elim, playoff_rounds, playoff_champ = drift_batches[4]
     assert playoff_elim is False
+    assert playoff_rounds == _measurement.SURVIVOR_ROUNDS
+    assert playoff_champ is False
     assert playoff_widths[0] == 10
     assert set(playoff_widths) == {1, 3, 4, 10}
 
-    # 3. Exact tie in playoff breaks in favor of default.
-    def tie_latency(batch_no: int, width: int, eliminate: bool) -> float:
+    # 3. Exact ties in the playoff break by earliest global candidate index
+    # (consistent with ordinary batches and tuning_ledger.analyze).
+    def tie_lowest_index_latency(batch_no: int, width: int, eliminate: bool) -> float:
         if not eliminate:
             return 10.0 if width in (1, 3) else 15.0
         return drift_latency(batch_no, width, eliminate)
 
-    tie_batches = install_timer(tie_latency)
-    with session(tmp_path / "tie", race_batch=3, compile_workers=0) as engine:
+    tie_batches = install_timer(tie_lowest_index_latency)
+    with session(tmp_path / "tie-low", race_batch=3, compile_workers=0) as engine:
         res = engine.prepare(
             (
                 request(
-                    name="tie",
+                    name="tie-low",
                     tuning=contract(default=3, values=tuple(range(1, 13))),
                     benchmark=make_benchmark(),
                 ),
             )
         )
-        assert res.selections["tie"].config.width == 3
+        # width=1 (index 0) beats default width=3 (index 2) on an exact tie.
+        assert res.selections["tie-low"].config.width == 1
+        tie_record = engine._race_progress_cache().ledger_records()[-1]["record"]
+        assert tie_record["champion"]["index"] == 0
+        assert tuning_ledger.analyze(tie_record)["winner_index"] == 0
     assert len(tie_batches) == 5
     assert tie_batches[4][1] is False
 
-    # 4. Checkpoint-resumed race counts restored_batches toward the >3 threshold:
+    def tie_default_earlier_latency(
+        batch_no: int, width: int, eliminate: bool
+    ) -> float:
+        if not eliminate:
+            return 10.0 if width in (3, 10) else 15.0
+        return drift_latency(batch_no, width, eliminate)
+
+    install_timer(tie_default_earlier_latency)
+    with session(tmp_path / "tie-def", race_batch=3, compile_workers=0) as engine:
+        res = engine.prepare(
+            (
+                request(
+                    name="tie-def",
+                    tuning=contract(default=3, values=tuple(range(1, 13))),
+                    benchmark=make_benchmark(),
+                ),
+            )
+        )
+        # width=3 (index 2) beats carried champion width=10 (index 9) on tie.
+        assert res.selections["tie-def"].config.width == 3
+        tie_record = engine._race_progress_cache().ledger_records()[-1]["record"]
+        assert tie_record["champion"]["index"] == 2
+        assert tuning_ledger.analyze(tie_record)["winner_index"] == 2
+
+    # 4. Checkpoint-resumed race counts restored_batches toward the >=4 threshold:
     # stop after 3 batches (9 of 12 measured), then resume for the final 1 batch
-    # (restored_batches=3 + batches_run=1 == 4 > 3) and confirm the playoff runs.
+    # (restored_batches=3 + batches_run=1 == 4) and confirm the playoff runs.
     resumed_dir = tmp_path / "resumed"
     interrupted_batches = []
 
@@ -3725,4 +3773,605 @@ def test_matched_clock_playoff_corrects_drift_and_skips_short_races(
     assert len(resumed_batches) == 2
     assert resumed_batches[0][1] is True
     assert resumed_batches[1][1] is False
+    assert resumed_batches[1][2] == _measurement.SURVIVOR_ROUNDS
     assert set(resumed_batches[1][0]) == {1, 3, 4, 10}
+
+
+def test_matched_clock_playoff_real_measure_rounds_and_ledger_integrity(
+    tmp_path, monkeypatch
+):
+    """Real measure_race_steps bounds playoff to SURVIVOR_ROUNDS and isolates ledger rounds."""
+    from contextlib import contextmanager
+    from b12x.preparation import _measurement
+    from b12x.preparation import session as session_module
+    from b12x.tools import tuning_ledger
+    from .test_race_elimination import _Timer
+
+    @contextmanager
+    def _noop_scope(*_args, **_kwargs):
+        yield None
+
+    monkeypatch.setattr(torch.cuda, "device", _noop_scope)
+    monkeypatch.setattr(
+        torch.cuda,
+        "current_stream",
+        lambda *_args: SimpleNamespace(synchronize=lambda: None),
+    )
+    monkeypatch.setattr(_measurement, "no_compilation", _noop_scope)
+    monkeypatch.setattr(_measurement, "ROUND_BUDGET_US", 0)
+
+    class _HostTimer(_Timer):
+        def close(self):
+            pass
+
+    now = [100.0]
+    monkeypatch.setattr(session_module.time, "perf_counter", lambda: now[0])
+
+    batch_timers = []
+    screening_latencies = {
+        1: {1: 10.0, 2: 14.0, 3: 13.0},
+        2: {1: 11.8, 4: 11.2, 5: 14.0, 6: 15.0},
+        3: {4: 11.0, 7: 13.5, 8: 14.5, 9: 15.5},
+        4: {4: 11.1, 10: 10.8, 11: 14.0, 12: 15.0},
+    }
+    playoff_latencies = {1: 9.5, 3: 11.5, 4: 10.5, 10: 10.8}
+
+    def prepare(calls, **kwargs):
+        batch_no = len(batch_timers) + 1
+        table = screening_latencies.get(batch_no, playoff_latencies)
+        timers = tuple(_HostTimer(table[call.output // 3]) for call in calls)
+        batch_timers.append(
+            (batch_no, tuple(call.output // 3 for call in calls), timers)
+        )
+        yield
+        return _measurement.PreparedRace(timers, None, 1)
+
+    monkeypatch.setattr(_measurement, "prepare_race_steps", prepare)
+
+    def benchmark(state):
+        now[0] += 0.05
+        return PreparedCall(run=lambda: state.value, produce=lambda: None)
+
+    with session(
+        tmp_path / "default-rounds", race_batch=3, compile_workers=0
+    ) as engine:
+        res = engine.prepare(
+            (
+                request(
+                    name="real-playoff",
+                    tuning=contract(default=3, values=tuple(range(1, 13))),
+                    benchmark=benchmark,
+                ),
+            )
+        )
+        assert res.selections["real-playoff"].config.width == 1
+        record = engine._race_progress_cache().ledger_records()[-1]["record"]
+
+    assert len(batch_timers) == 5
+    _, playoff_widths, playoff_timers = batch_timers[4]
+    assert set(playoff_widths) == {1, 3, 4, 10}
+    # Every finalist completes exactly SURVIVOR_ROUNDS (3), not COLLECTIVE_MAX_ROUNDS (15).
+    assert all(
+        timer.replays == _measurement.SURVIVOR_ROUNDS for timer in playoff_timers
+    )
+
+    assert [batch["playoff"] for batch in record["batches"]] == [
+        False,
+        False,
+        False,
+        False,
+        True,
+    ]
+    assert record["batches"][4]["scoring_start_round"] == 0
+    assert record["champion"]["index"] == 0
+    assert record["champion"]["latency_us"] == pytest.approx(9.5)
+
+    # Finalists' rounds hold isolated matched-clock playoff samples only.
+    for width, expected_batch in ((1, 1), (3, 1), (4, 2), (10, 4)):
+        cand = record["candidates"][width - 1]
+        assert cand["batch"] == expected_batch
+        assert cand["latency_us"] == pytest.approx(playoff_latencies[width])
+        assert [row["round"] for row in cand["rounds"]] == [0, 1, 2]
+        assert all(row["n"] == 1 and row["repetitions"] == 1 for row in cand["rounds"])
+        assert all(
+            row["mean_us"] == pytest.approx(playoff_latencies[width])
+            and row["stdev_us"] == pytest.approx(0.0)
+            for row in cand["rounds"]
+        )
+        assert cand["screening_rounds"]
+
+    # Non-finalists carry no screening_rounds key and retain their original rounds.
+    non_finalist = record["candidates"][1]  # width=2
+    assert "screening_rounds" not in non_finalist
+    assert non_finalist["latency_us"] == pytest.approx(14.0)
+
+    # Playoff preparation (3 non-champion finalists * 0.05s) is booked to prepare phase
+    # alongside the 12 ordinary candidates (15 * 0.05s = 0.75s).
+    assert record["phase_seconds"]["prepare"] == pytest.approx(0.75, abs=1e-6)
+
+    analysis = tuning_ledger.analyze(record)
+    assert analysis["winner_index"] == 0
+    assert analysis["winner_cv"] == pytest.approx(0.0)
+    assert analysis["noise_cv"] == pytest.approx(0.0)
+
+    # A smaller session.rounds budget (2 < SURVIVOR_ROUNDS) still bounds the playoff.
+    batch_timers.clear()
+    with session(
+        tmp_path / "small-rounds", rounds=2, race_batch=3, compile_workers=0
+    ) as engine:
+        res = engine.prepare(
+            (
+                request(
+                    name="small-rounds",
+                    tuning=contract(default=3, values=tuple(range(1, 13))),
+                    benchmark=benchmark,
+                ),
+            )
+        )
+        assert res.selections["small-rounds"].config.width == 1
+    assert len(batch_timers) == 5
+    assert all(timer.replays == 2 for timer in batch_timers[4][2])
+
+
+def test_matched_clock_playoff_cancel_resume_and_reclaim(tmp_path, monkeypatch):
+    """Cancel during playoff resumes the pending playoff on restart and arms reclaim."""
+    from b12x.preparation import _measurement
+    from b12x.preparation import session as session_module
+
+    now = [200.0]
+    monkeypatch.setattr(session_module.time, "perf_counter", lambda: now[0])
+
+    def benchmark(state):
+        now[0] += 0.02
+        return PreparedCall(run=lambda: state.value, produce=lambda: None)
+
+    def drift_latency(batch_no: int, width: int, eliminate: bool) -> float:
+        if not eliminate:
+            return {1: 9.5, 3: 11.5, 4: 10.5, 10: 10.8}.get(width, 20.0 + width)
+        if batch_no == 1:
+            # width=2 is faster than width=1's later drifted batch-2 timing (11.8),
+            # verifying persisted batch_winners preserves early winner width=1 across resume.
+            return {1: 10.0, 2: 11.4, 3: 13.0}[width]
+        if batch_no == 2:
+            return {1: 11.8, 4: 11.2, 5: 14.0, 6: 15.0}[width]
+        if batch_no == 3:
+            return {4: 11.0, 7: 13.5, 8: 14.5, 9: 15.5}[width]
+        return {4: 11.1, 10: 10.8, 11: 14.0, 12: 15.0}[width]
+
+    def prepare(calls, **kwargs):
+        yield
+        return SimpleNamespace(
+            calls=calls,
+            close=lambda: None,
+            completed_rounds=0,
+            planned_rounds=0,
+            active_count=len(calls),
+            latest_round_us=(),
+        )
+
+    monkeypatch.setattr(_measurement, "prepare_race_steps", prepare)
+    cache_dir = tmp_path / "cancel-playoff"
+
+    # Run 1: complete all 4 ordinary batches, then cancel when the playoff starts.
+    run1_batches = []
+    with session(cache_dir, race_batch=3, compile_workers=0) as engine:
+
+        def cancel_on_playoff(race, **kwargs):
+            batch_no = len(run1_batches) + 1
+            widths = tuple(call.output // 3 for call in race.calls)
+            eliminate = kwargs.get("eliminate", True)
+            if not eliminate:
+                engine.cancel_tuning()
+                yield
+                return _measurement.RaceMeasurements(tuple(1.0 for _ in widths), 0)
+            run1_batches.append((widths, eliminate))
+            yield
+            return _measurement.RaceMeasurements(
+                tuple(drift_latency(batch_no, w, eliminate) for w in widths), 0
+            )
+
+        monkeypatch.setattr(_measurement, "measure_race_steps", cancel_on_playoff)
+        engine.prepare(
+            (
+                request(
+                    name="cancel-playoff",
+                    tuning=contract(default=3, values=tuple(range(1, 13))),
+                    benchmark=benchmark,
+                ),
+            )
+        )
+        assert not engine._cache.records
+        race_cache = engine._race_progress_cache()
+        rows = race_cache.connection.execute("SELECT key FROM races_v1").fetchall()
+        assert len(rows) == 1
+        ckpt_key = rows[0][0]
+        ckpt = race_cache.load(ckpt_key)
+        assert ckpt is not None
+        assert len(ckpt.measurements) == 12
+        assert ckpt.champion == 9  # drifted pre-playoff width=10
+        assert ckpt.batches_run == 4
+        assert ckpt.playoff_done is False
+        assert 0 in ckpt.batch_winners
+
+    assert len(run1_batches) == 4
+
+    # Run 2: resume with all 12 candidates restored (batches_run=0, remaining=[]),
+    # even with a larger race_batch=32. The pending playoff must still run,
+    # instantiate the carried champion, select width=1, cache it, and arm reclaim.
+    run2_batches = []
+    reclaim_calls = []
+
+    def resume_measure(race, **kwargs):
+        widths = tuple(call.output // 3 for call in race.calls)
+        eliminate = kwargs.get("eliminate", True)
+        run2_batches.append((widths, eliminate, kwargs.get("rounds")))
+        yield
+        return _measurement.RaceMeasurements(
+            tuple(drift_latency(5, w, eliminate) for w in widths), 0
+        )
+
+    monkeypatch.setattr(_measurement, "measure_race_steps", resume_measure)
+    snapshots = []
+    with session(cache_dir, race_batch=32, compile_workers=0) as engine:
+        orig_reclaim = PreparationJob._maybe_reclaim_device_pressure
+
+        def spy_reclaim(job):
+            reclaim_calls.append((job._benchmarked, job._ran_playoff))
+            return orig_reclaim(job)
+
+        monkeypatch.setattr(
+            PreparationJob, "_maybe_reclaim_device_pressure", spy_reclaim
+        )
+        res = engine.prepare(
+            (
+                request(
+                    name="cancel-playoff",
+                    tuning=contract(default=3, values=tuple(range(1, 13))),
+                    benchmark=benchmark,
+                ),
+            ),
+            progress=snapshots.append,
+        )
+        assert res.selections["cancel-playoff"].config.width == 1
+        assert res.selections["cancel-playoff"].source == "tuned"
+        assert res.benchmarked_candidates == 0
+        assert res.restored_candidates == 12
+        assert res.rejected_candidates == 0
+        assert (
+            snapshots[-1].completed_candidates == snapshots[-1].total_candidates == 12
+        )
+        assert engine._cache.records
+        ckpt_after = engine._race_progress_cache().load(ckpt_key)
+        assert ckpt_after is not None
+        assert ckpt_after.playoff_done is True
+        assert ckpt_after.champion == 0
+        record = engine._race_progress_cache().ledger_records()[-1]["record"]
+        assert len(record["batches"]) == 1
+        assert record["batches"][0]["playoff"] is True
+        assert record["phase_seconds"]["prepare"] == pytest.approx(0.08, abs=1e-6)
+        for idx in (0, 2, 3, 9):
+            assert record["candidates"][idx]["prepare_seconds"] == pytest.approx(
+                0.02, abs=1e-6
+            )
+
+    assert len(run2_batches) == 1
+    assert run2_batches[0][1] is False
+    assert run2_batches[0][2] == _measurement.SURVIVOR_ROUNDS
+    assert run2_batches[0][0][0] == 10
+    assert set(run2_batches[0][0]) == {1, 3, 4, 10}
+    assert reclaim_calls == [(0, True)]
+
+
+def test_matched_clock_playoff_race_batch_one_and_sharded_tp(tmp_path, monkeypatch):
+    """Playoff respects race_batch=1 cap and does not rerun on completed TP shards."""
+    from b12x.preparation import _measurement
+    from b12x.tools import tuning_ledger
+
+    def make_benchmark():
+        return lambda state: PreparedCall(run=lambda: state.value, produce=lambda: None)
+
+    def prepare(calls, **kwargs):
+        yield
+        return SimpleNamespace(
+            calls=calls,
+            close=lambda: None,
+            completed_rounds=0,
+            planned_rounds=0,
+            active_count=len(calls),
+            latest_round_us=(),
+        )
+
+    monkeypatch.setattr(_measurement, "prepare_race_steps", prepare)
+
+    # 1. race_batch=1 with 4 candidates -> 4 batches -> playoff capped at min(4, 1+1) = 2.
+    rb1_batches = []
+
+    def rb1_measure(race, **kwargs):
+        widths = tuple(call.output // 3 for call in race.calls)
+        eliminate = kwargs.get("eliminate", True)
+        rb1_batches.append((widths, eliminate))
+        yield
+        if not eliminate:
+            scores = {1: 8.0, 2: 9.0, 3: 10.0, 4: 9.5}
+        else:
+            scores = {1: 11.0, 2: 12.0, 3: 13.0, 4: 10.0}
+        return _measurement.RaceMeasurements(tuple(scores[w] for w in widths), 0)
+
+    monkeypatch.setattr(_measurement, "measure_race_steps", rb1_measure)
+    with session(tmp_path / "rb1", race_batch=1, compile_workers=0) as engine:
+        res = engine.prepare(
+            (
+                request(
+                    name="rb1",
+                    tuning=contract(default=2, values=(1, 2, 3, 4)),
+                    benchmark=make_benchmark(),
+                ),
+            )
+        )
+        assert res.selections["rb1"].config.width == 2
+    assert len(rb1_batches) == 5
+    assert rb1_batches[4][1] is False
+    assert len(rb1_batches[4][0]) == 2
+    assert set(rb1_batches[4][0]) == {4, 2}
+
+    # 2. Sharded TP (2 ranks, 16 candidates -> 8 local per shard, race_batch=2 -> 4 batches):
+    # each shard runs its local playoff and persists playoff_done=True; resuming a completed
+    # shard before consolidation must not rerun _trial or _measure.
+    tp_dir = tmp_path / "sharded-tp"
+    shard_batches = {0: [], 1: []}
+
+    def make_tp_measure(rank):
+        def _measure(race, **kwargs):
+            widths = tuple(call.output // 3 for call in race.calls)
+            eliminate = kwargs.get("eliminate", True)
+            batch_no = len(shard_batches[rank]) + 1
+            shard_batches[rank].append((widths, eliminate))
+            yield
+            if not eliminate:
+                latencies = tuple(
+                    7.5 if w == 1 else (8.0 if w == 2 else 10.0 + 0.1 * w)
+                    for w in widths
+                )
+            else:
+                # Simulate late-batch candidates looking faster before playoff.
+                latencies = tuple(12.0 - 0.1 * batch_no + 0.01 * w for w in widths)
+            return _measurement.RaceMeasurements(latencies, 0)
+
+        return _measure
+
+    def make_tp_req():
+        return request(
+            name="tp-race",
+            tuning=contract(default=3, values=tuple(range(1, 17))),
+            benchmark=make_benchmark(),
+        )
+
+    contributions = []
+    for rank in (0, 1):
+        monkeypatch.setattr(_measurement, "measure_race_steps", make_tp_measure(rank))
+        with session(tp_dir, race_batch=2, compile_workers=0) as engine:
+            engine.configure_tuning_shard(rank, (0, 1))
+            job = engine.begin((make_tp_req(),))
+            snap = job.advance().ready_cache
+            progress = job.advance(cache=(snap, snap))
+            while not progress.ready_tuning:
+                progress = job.advance()
+            contributions.append(progress.ready_tuning[0])
+            job.close()
+
+    assert len(shard_batches[0]) == 5 and shard_batches[0][4][1] is False
+    assert len(shard_batches[1]) == 5 and shard_batches[1][4][1] is False
+
+    # Resuming completed shard 0 before winner consolidation must not rerun _trial.
+    monkeypatch.setattr(
+        PreparationJob, "_trial", lambda *args: pytest.fail("completed shard retuned")
+    )
+    winner = min(contributions, key=lambda c: (c.latency_us, c.candidate_index))
+    with session(tp_dir, race_batch=2, compile_workers=0) as engine:
+        engine.configure_tuning_shard(0, (0, 1))
+        job = engine.begin((make_tp_req(),))
+        snap = job.advance().ready_cache
+        progress = job.advance(cache=(snap, snap))
+        while not progress.ready_tuning:
+            progress = job.advance()
+        assert progress.ready_tuning == (contributions[0],)
+        assert progress.measured_candidates == 0
+        assert progress.restored_candidates == 8
+        progress = job.advance(tuning=(winner,))
+        while not progress.done:
+            progress = job.advance()
+        res = job.result()
+        assert res.selections["tp-race"].config.width == 1
+
+    runs = tuning_ledger.merge_runs(tuning_ledger.load_records(tp_dir))
+    complete_runs = [r for r in runs if r["_ledger"].get("shards_merged") == 2]
+    assert complete_runs
+    merged = complete_runs[0]
+    assert merged["champion"]["index"] == 0
+    assert sum(1 for b in merged["batches"] if b.get("playoff")) == 2
+    assert tuning_ledger.analyze(merged)["winner_index"] == 0
+
+
+def test_matched_clock_playoff_launch_rejection_handling(tmp_path, monkeypatch, caplog):
+    """Playoff launch rejections log/record rejections, skip caching, and keep counters valid."""
+    import json
+    import logging
+    from b12x.preparation import _measurement
+
+    error = _cuda_error(monkeypatch)
+
+    def prepare(calls, **kwargs):
+        yield
+        return SimpleNamespace(
+            calls=calls,
+            close=lambda: None,
+            completed_rounds=0,
+            planned_rounds=0,
+            active_count=len(calls),
+            latest_round_us=(),
+        )
+
+    def drift_latency(batch_no: int, width: int, eliminate: bool) -> float:
+        if not eliminate:
+            return {1: 9.5, 3: 11.5, 4: 10.5, 10: 10.8}.get(width, 20.0 + width)
+        if batch_no == 1:
+            return {1: 10.0, 2: 14.0, 3: 13.0}[width]
+        if batch_no == 2:
+            return {1: 11.8, 4: 11.2, 5: 14.0, 6: 15.0}[width]
+        if batch_no == 3:
+            return {4: 11.0, 7: 13.5, 8: 14.5, 9: 15.5}[width]
+        return {4: 11.1, 10: 10.8, 11: 14.0, 12: 15.0}[width]
+
+    monkeypatch.setattr(_measurement, "prepare_race_steps", prepare)
+
+    # Sub-case A: non-champion finalist (width=1) fails launch during playoff.
+    trace_dir = tmp_path / "trace-reject"
+    monkeypatch.setenv("B12X_PREPARATION_TRACE_DIR", str(trace_dir))
+    batches_seen = []
+    width1_calls = [0]
+
+    def reject_playoff_benchmark(state):
+        def run():
+            if state.value // 3 == 1:
+                width1_calls[0] += 1
+                if width1_calls[0] >= 2:
+                    raise error
+            return state.value
+
+        return PreparedCall(run=run, produce=lambda: None)
+
+    def measure_a(race, **kwargs):
+        batch_no = len(batches_seen) + 1
+        widths = tuple(call.output // 3 for call in race.calls)
+        eliminate = kwargs.get("eliminate", True)
+        batches_seen.append((widths, eliminate))
+        yield
+        return _measurement.RaceMeasurements(
+            tuple(drift_latency(batch_no, w, eliminate) for w in widths), 0
+        )
+
+    monkeypatch.setattr(_measurement, "measure_race_steps", measure_a)
+    snapshots = []
+    with caplog.at_level(logging.WARNING, logger="b12x.preparation"):
+        with session(tmp_path / "reject-a", race_batch=3, compile_workers=0) as engine:
+            res = engine.prepare(
+                (
+                    request(
+                        name="reject-playoff",
+                        tuning=contract(default=3, values=tuple(range(1, 13))),
+                        benchmark=reject_playoff_benchmark,
+                    ),
+                ),
+                progress=snapshots.append,
+            )
+            # Remaining finalists {10, 3, 4} still race; width=4 wins, but selection is NOT cached.
+            assert res.selections["reject-playoff"].config.width == 4
+            assert not engine._cache.records
+            assert res.benchmarked_candidates == 11
+            assert res.rejected_candidates == 1
+            assert res.coverage["reject-playoff"]["measured_count"] == 11
+            assert (
+                snapshots[-1].completed_candidates
+                == snapshots[-1].total_candidates
+                == 12
+            )
+            record = engine._race_progress_cache().ledger_records()[-1]["record"]
+            assert record["rejected_count"] == 1
+            assert [item["index"] for item in record["rejected"]] == [0]
+            assert record["candidates"][0]["latency_us"] is None
+            rows = (
+                engine._race_progress_cache()
+                .connection.execute("SELECT key FROM races_v1")
+                .fetchall()
+            )
+            ckpt = engine._race_progress_cache().load(rows[0][0])
+            assert ckpt is not None and ckpt.playoff_done is False
+
+    assert any("playoff candidate 0" in rec.message for rec in caplog.records)
+    trace_events = [
+        json.loads(line)
+        for path in trace_dir.glob("*.jsonl")
+        for line in path.read_text().splitlines()
+    ]
+    assert any(
+        ev.get("event") == "candidate_rejected"
+        and ev.get("candidate_index") == 0
+        and ev.get("playoff") is True
+        for ev in trace_events
+    )
+    monkeypatch.delenv("B12X_PREPARATION_TRACE_DIR", raising=False)
+
+    # Sub-case B: resumed champion fails launch when resuming straight into a pending playoff.
+    resume_dir = tmp_path / "reject-champ"
+    run1_batches = []
+    with session(resume_dir, race_batch=3, compile_workers=0) as engine:
+
+        def cancel_playoff(race, **kwargs):
+            batch_no = len(run1_batches) + 1
+            widths = tuple(call.output // 3 for call in race.calls)
+            eliminate = kwargs.get("eliminate", True)
+            if not eliminate:
+                engine.cancel_tuning()
+                yield
+                return _measurement.RaceMeasurements(tuple(1.0 for _ in widths), 0)
+            run1_batches.append((widths, eliminate))
+            yield
+            return _measurement.RaceMeasurements(
+                tuple(drift_latency(batch_no, w, eliminate) for w in widths), 0
+            )
+
+        monkeypatch.setattr(_measurement, "measure_race_steps", cancel_playoff)
+        engine.prepare(
+            (
+                request(
+                    name="reject-champ",
+                    tuning=contract(default=3, values=tuple(range(1, 13))),
+                    benchmark=lambda state: PreparedCall(
+                        run=lambda: state.value, produce=lambda: None
+                    ),
+                ),
+            )
+        )
+
+    # On restart, carried champion width=10 fails launch -> checkpoint deleted and full re-race runs.
+    run2_batches = []
+
+    def measure_b(race, **kwargs):
+        batch_no = len(run2_batches) + 1
+        widths = tuple(call.output // 3 for call in race.calls)
+        eliminate = kwargs.get("eliminate", True)
+        run2_batches.append((widths, eliminate))
+        yield
+        if not eliminate:
+            return _measurement.RaceMeasurements(
+                tuple({1: 9.5, 3: 11.5, 4: 10.5}.get(w, 12.0 + w) for w in widths), 0
+            )
+        return _measurement.RaceMeasurements(tuple(10.0 + 0.1 * w for w in widths), 0)
+
+    monkeypatch.setattr(_measurement, "measure_race_steps", measure_b)
+    snapshots.clear()
+    with session(resume_dir, race_batch=3, compile_workers=0) as engine:
+        res = engine.prepare(
+            (
+                request(
+                    name="reject-champ",
+                    tuning=contract(default=3, values=tuple(range(1, 13))),
+                    benchmark=lambda state: PreparedCall(
+                        run=(lambda: (_ for _ in ()).throw(error))
+                        if state.value // 3 == 10
+                        else (lambda: state.value),
+                        produce=lambda: None,
+                    ),
+                ),
+            ),
+            progress=snapshots.append,
+        )
+        assert res.selections["reject-champ"].config.width == 1
+        assert res.restored_candidates == 0
+        assert res.benchmarked_candidates == 11
+        assert res.rejected_candidates == 1
+        assert res.coverage["reject-champ"]["measured_count"] == 11
+        assert (
+            snapshots[-1].completed_candidates == snapshots[-1].total_candidates == 12
+        )
+        assert not engine._cache.records
