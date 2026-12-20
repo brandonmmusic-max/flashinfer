@@ -51,6 +51,7 @@ from b12x._lib.intrinsics.memory import (
     u32_as_f32,
 )
 from b12x._lib.intrinsics.mma import tf32_mma_m16n8k8_f32
+from b12x._lib.intrinsics.mxfp8_scale import fill_scale_mma_mtail_127
 from b12x._lib.intrinsics.packed import f32_to_raw_bits, f32_to_tf32_bits
 from b12x._lib.intrinsics.sync import st_release_gpu_u32
 from b12x._lib.program_cache import program_cache
@@ -100,6 +101,7 @@ SPLIT_LAGGED_HIDDEN_SIZES = (4096, 5120, 7168)
 CLUSTER_AR_MHC_MAX_TOKENS = 4096
 _CLUSTER_AR_MHC_MAX_ROW_BLOCKS = 128
 CLUSTER_AR_MHC_ONESHOT_MAX_TOKENS = 1
+_CLUSTER_AR_MHC_CLUSTER4_MAX_TOKENS = 2
 _MAX_CLUSTER_ALLREDUCE_SIZE = 4
 CLUSTER_AR_MHC_WORLD_SIZES = (2, 3, 4, 6, 8)
 CLUSTER_AR_MHC_CLUSTER_SIZES = (1, 2, 4, 8)
@@ -119,7 +121,11 @@ def cluster_allreduce_cluster_size(tokens: int) -> int:
     barriers and keeps every warp full-width (32 lanes = 512B coalesced PCIe TLP
     bursts) for ``M >= 3``.
     """
-    return _MAX_CLUSTER_ALLREDUCE_SIZE if int(tokens) <= 2 else 1
+    return (
+        _MAX_CLUSTER_ALLREDUCE_SIZE
+        if int(tokens) <= _CLUSTER_AR_MHC_CLUSTER4_MAX_TOKENS
+        else 1
+    )
 
 
 def _is_legal_cluster_allreduce_size(packs: int, cluster_size: int) -> bool:
@@ -560,41 +566,6 @@ def _ld_dsm_f32(smem_u32: Uint32, cta_rank: Int32, *, loc=None, ip=None) -> Floa
             ip=ip,
         )
     )
-
-
-@cute.jit
-def _fill_scale_mma_mtail_127(
-    scale_mma_base: Int64,
-    tokens: Int32,
-    k_tiles: Int32,
-    linear_cta: Int32,
-    num_ctas: Int32,
-    tid: Int32,
-    threads: Int32,
-) -> None:
-    """Fill M-tail rows ``[tokens, ceil(tokens/128)*128)`` of ``a_scales_mma`` with UE8M0 127.
-
-    Active rows occupy ``local_row < (tokens & 127)`` inside the final 128-row
-    MMA scale tile; tail words occupy ``local_row >= (tokens & 127)`` across
-    all ``k_tiles`` 512-byte blocks, so stores are disjoint from active-row
-    writes and require no inter-CTA synchronization.
-    """
-    tail_start = tokens & Int32(127)
-    if tail_start != Int32(0):
-        last_tile_m = tokens >> Int32(7)
-        tile_base = scale_mma_base + Int64(last_tile_m) * Int64(k_tiles) * Int64(512)
-        total_words = k_tiles * Int32(128)
-        word_idx = linear_cta * threads + tid
-        stride = num_ctas * threads
-        while word_idx < total_words:
-            w = word_idx & Int32(127)
-            local_row = ((w & Int32(3)) << Int32(5)) | (w >> Int32(2))
-            if local_row >= tail_start:
-                st_global_u32(
-                    tile_base + Int64(word_idx) * Int64(4),
-                    Uint32(0x7F7F7F7F),
-                )
-            word_idx += stride
 
 
 class ClusterMhcPostYNorm:
@@ -1098,10 +1069,23 @@ class ClusterMhcPostYNorm:
                                 + mma_tk * Int32(512)
                             )
                             a_scales_mma[Int64(scale_mma_offset)] = scale_u8
+                            if const_expr(self.groups_k % 4 != 0):
+                                if group == Int32(self.groups_k - 1):
+                                    for pad_k4 in cutlass.range_constexpr(
+                                        self.groups_k % 4, 4
+                                    ):
+                                        pad_offset = (
+                                            mma_r32 * Int32(16)
+                                            + mma_r4 * Int32(4)
+                                            + mma_tm * Int32(self.mma_tile_m_stride)
+                                            + Int32(pad_k4)
+                                            + mma_tk * Int32(512)
+                                        )
+                                        a_scales_mma[Int64(pad_offset)] = Uint8(127)
 
         if const_expr(self.emit_mxfp8_dense):
             gdim_x, gdim_y, _ = cute.arch.grid_dim()
-            _fill_scale_mma_mtail_127(
+            fill_scale_mma_mtail_127(
                 get_ptr_as_int64(a_scales_mma, Int64(0)),
                 Int32(gdim_y),
                 Int32(self.k_tiles),
@@ -2489,8 +2473,8 @@ def _compile_cluster_post_y_norm(
         make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(Uint32, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=4),
+        make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=4),
     )
     compiled_by_cluster: dict[int, object] = {}
     with torch.cuda.device(ordinal):
@@ -2576,7 +2560,11 @@ def _compile_cluster_post_y_norm(
             a_scales_mma=a_scales_mma,
         )
         av_t = a_values if (emit_mxfp8 and a_values is not None) else y
-        as_t = a_scales if (emit_mxfp8 and a_scales is not None) else y
+        as_t = (
+            a_scales
+            if (emit_mxfp8 and emit_scale_rows_resolved and a_scales is not None)
+            else y
+        )
         am_t = a_scales_mma if (emit_mxfp8_dense and a_scales_mma is not None) else as_t
         stream_int = stream.cuda_stream if hasattr(stream, "cuda_stream") else stream
         run_compiled(
@@ -2619,10 +2607,10 @@ def _compile_cluster_post_y_norm(
                     Uint32, av_t.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
                 ),
                 make_ptr(
-                    Uint8, as_t.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+                    Uint8, as_t.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
                 ),
                 make_ptr(
-                    Uint8, am_t.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+                    Uint8, am_t.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
                 ),
                 Int32(tokens),
                 cuda_stream_from_int_or_current(stream_int),
@@ -3233,8 +3221,13 @@ def _cluster_allreduce_required_regimes(
     row_blocks = _cluster_ar_row_blocks(max_tokens_i)
     if cluster_size is not None:
         return ((int(cluster_size), row_blocks),)
-    regimes: list[tuple[int, int]] = [(4, min(max_tokens_i, 4))]
-    if max_tokens_i >= 5:
+    regimes: list[tuple[int, int]] = [
+        (
+            _MAX_CLUSTER_ALLREDUCE_SIZE,
+            min(max_tokens_i, _CLUSTER_AR_MHC_CLUSTER4_MAX_TOKENS),
+        )
+    ]
+    if max_tokens_i > _CLUSTER_AR_MHC_CLUSTER4_MAX_TOKENS:
         regimes.append((1, row_blocks))
     return tuple(regimes)
 
@@ -3751,7 +3744,7 @@ class ClusterMhcAllReducePostYNorm:
             )
 
         if const_expr(self.emit_mxfp8_dense):
-            _fill_scale_mma_mtail_127(
+            fill_scale_mma_mtail_127(
                 get_ptr_as_int64(a_scales_mma, Int64(0)),
                 tokens,
                 Int32(self.k_tiles),
@@ -4291,6 +4284,19 @@ class ClusterMhcAllReducePostYNorm:
                                 + mma_tk * Int32(512)
                             )
                             a_scales_mma[Int64(scale_mma_offset)] = scale_u8
+                            if const_expr(self.groups_k % 4 != 0):
+                                if group == Int32(self.groups_k - 1):
+                                    for pad_k4 in cutlass.range_constexpr(
+                                        self.groups_k % 4, 4
+                                    ):
+                                        pad_offset = (
+                                            mma_r32 * Int32(16)
+                                            + mma_r4 * Int32(4)
+                                            + mma_tm * Int32(self.mma_tile_m_stride)
+                                            + Int32(pad_k4)
+                                            + mma_tk * Int32(512)
+                                        )
+                                        a_scales_mma[Int64(pad_offset)] = Uint8(127)
 
 
 @program_cache
@@ -4353,7 +4359,11 @@ def compile_cluster_allreduce_post_y_norm(
     # looping up to 32 rows per CTA across 128 row blocks when M > 128).
     # Runtime dispatch clamps requested_cs <= cluster_allreduce_cluster_size(tokens) <= 4,
     # so any cluster_size > _MAX_CLUSTER_ALLREDUCE_SIZE never compiles unreachable cubins.
-    for sample_tokens in (1, 2, 3):
+    for sample_tokens in (
+        1,
+        _CLUSTER_AR_MHC_CLUSTER4_MAX_TOKENS,
+        _CLUSTER_AR_MHC_CLUSTER4_MAX_TOKENS + 1,
+    ):
         req_cs = (
             int(cluster_size)
             if cluster_size is not None
@@ -4381,8 +4391,8 @@ def compile_cluster_allreduce_post_y_norm(
         make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(Uint32, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=4),
+        make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=4),
     )
     compiled_by_spec: dict[tuple[int, str], object] = {}
     max_resident_rows_by_spec: dict[tuple[int, str], int | None] = {}
@@ -4547,7 +4557,11 @@ def compile_cluster_allreduce_post_y_norm(
             )
         add_t = input_addend if has_addend else x
         av_t = a_values if (emit_mxfp8 and a_values is not None) else y
-        as_t = a_scales if (emit_mxfp8 and a_scales is not None) else y
+        as_t = (
+            a_scales
+            if (emit_mxfp8 and emit_scale_rows_resolved and a_scales is not None)
+            else y
+        )
         am_t = a_scales_mma if (emit_mxfp8_dense and a_scales_mma is not None) else as_t
         sig_addr = (
             int(signal_table_address)
@@ -4615,10 +4629,10 @@ def compile_cluster_allreduce_post_y_norm(
                     Uint32, av_t.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
                 ),
                 make_ptr(
-                    Uint8, as_t.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+                    Uint8, as_t.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
                 ),
                 make_ptr(
-                    Uint8, am_t.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+                    Uint8, am_t.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
                 ),
                 Int64(int(shard_packs)),
                 Int64(int(payload_ready_region_packs)),

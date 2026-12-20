@@ -1964,19 +1964,20 @@ def test_cluster_post_y_norm_pdl_launch_dependents_guard_cpu() -> None:
     assert match is not None and int(match.group(1)) >= 8
 
 
-@pytest.mark.parametrize("hidden", [4096, 5120])
+@pytest.mark.parametrize("hidden", [4096, 5120, 7168])
 @pytest.mark.parametrize("tokens", [1, 2, 3, 5, 130])
 def test_cluster_post_y_norm_dense_mxfp8_and_mtail_127_gpu(
     hidden: int, tokens: int
 ) -> None:
     """Verify ClusterMhcPostYNorm emit_mxfp8_dense=True produces 0-ULP a_values and
-    a_scales_mma parity against quantize_mxfp8_rows_cute and overwrites poisoned 0xAA
-    M-tail bytes [tokens, ceil(tokens/128)*128) with UE8M0 127."""
+    a_scales_mma parity against quantize_mxfp8_rows_cute (including 4-byte-aligned
+    scale slices) and overwrites poisoned 0xAA M-tail bytes with UE8M0 127."""
     _sm120_required()
     device = torch.device("cuda", torch.cuda.current_device())
     ordinal = int(device.index or 0)
     min_amax = 1e-4
     emit_scale_rows = tokens in (3, 130)
+    use_4b_offset = tokens == 3
 
     torch.manual_seed(5100 + hidden + tokens * 13)
     x = (
@@ -2017,12 +2018,27 @@ def test_cluster_post_y_norm_dense_mxfp8_and_mtail_127_gpu(
     out = torch.empty_like(residual)
     y = torch.empty_like(x)
     a_values = torch.empty((tokens, hidden), dtype=torch.uint8, device=device)
+
+    def _alloc_scale_buf(nbytes: int, fill: int | None = None) -> torch.Tensor:
+        if not use_4b_offset:
+            if fill is None:
+                return torch.empty((nbytes,), dtype=torch.uint8, device=device)
+            return torch.full((nbytes,), fill, dtype=torch.uint8, device=device)
+        if fill is None:
+            raw = torch.empty((nbytes + 16,), dtype=torch.uint8, device=device)
+        else:
+            raw = torch.full((nbytes + 16,), fill, dtype=torch.uint8, device=device)
+        off = (4 - (int(raw.data_ptr()) % 16)) % 16
+        sliced = raw[off : off + nbytes]
+        assert int(sliced.data_ptr()) % 16 == 4
+        return sliced
+
     a_scales = (
-        torch.empty((tokens, hidden // 32), dtype=torch.uint8, device=device)
+        _alloc_scale_buf(tokens * (hidden // 32)).view(tokens, hidden // 32)
         if emit_scale_rows
         else None
     )
-    a_scales_mma = torch.full((mma_bytes,), 0xAA, dtype=torch.uint8, device=device)
+    a_scales_mma = _alloc_scale_buf(mma_bytes, fill=0xAA)
 
     runner(
         x,
