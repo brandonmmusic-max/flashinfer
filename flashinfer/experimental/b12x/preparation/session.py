@@ -3404,6 +3404,7 @@ class PreparationJob:
                     )
                 )
                 batches_run += 1
+                playoff_done = False
                 for trial, latency in zip(
                     trials, measurement.latencies_us, strict=True
                 ):
@@ -3651,10 +3652,7 @@ class PreparationJob:
                                         measurements,
                                         best_index,
                                         batches_run=total_batches,
-                                        playoff_done=(
-                                            playoff_rejected == 0
-                                            and rejected_count == 0
-                                        ),
+                                        playoff_done=(playoff_rejected == 0),
                                         batch_winners=tuple(
                                             dict.fromkeys(batch_winners)
                                         ),

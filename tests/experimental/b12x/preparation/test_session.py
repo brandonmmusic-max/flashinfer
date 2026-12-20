@@ -4040,6 +4040,7 @@ def test_matched_clock_playoff_cancel_resume_and_reclaim(tmp_path, monkeypatch):
         assert (
             snapshots[-1].completed_candidates == snapshots[-1].total_candidates == 12
         )
+        assert snapshots[-1].candidates_prepared == 12
         assert engine._cache.records
         ckpt_after = engine._race_progress_cache().load(ckpt_key)
         assert ckpt_after is not None
@@ -4275,6 +4276,7 @@ def test_matched_clock_playoff_launch_rejection_handling(tmp_path, monkeypatch, 
                 == snapshots[-1].total_candidates
                 == 12
             )
+            assert snapshots[-1].candidates_prepared == 11
             record = engine._race_progress_cache().ledger_records()[-1]["record"]
             assert record["rejected_count"] == 1
             assert [item["index"] for item in record["rejected"]] == [0]
@@ -4374,4 +4376,207 @@ def test_matched_clock_playoff_launch_rejection_handling(tmp_path, monkeypatch, 
         assert (
             snapshots[-1].completed_candidates == snapshots[-1].total_candidates == 12
         )
+        assert snapshots[-1].candidates_prepared == 11
+        assert not engine._cache.records
+
+
+def test_matched_clock_playoff_screening_rejection_resume_and_sharded_rejection(
+    tmp_path, monkeypatch
+):
+    """Ordinary screening rejection still marks a clean playoff done, resets on retry success, and sharded playoff rejection blocks caching."""
+    from b12x.preparation import _measurement
+
+    error = _cuda_error(monkeypatch)
+
+    def prepare(calls, **kwargs):
+        yield
+        return SimpleNamespace(
+            calls=calls,
+            close=lambda: None,
+            completed_rounds=0,
+            planned_rounds=0,
+            active_count=len(calls),
+            latest_round_us=(),
+        )
+
+    monkeypatch.setattr(_measurement, "prepare_race_steps", prepare)
+
+    # 1. Ordinary screening batch rejects candidate width=12, then playoff finishes
+    # cleanly with playoff_rejected == 0 -> checkpoint persists playoff_done=True.
+    cache_dir = tmp_path / "screen-reject"
+    run1_batches = []
+
+    def measure_screen(race, **kwargs):
+        widths = tuple(call.output // 3 for call in race.calls)
+        eliminate = kwargs.get("eliminate", True)
+        run1_batches.append((widths, eliminate))
+        yield
+        if not eliminate:
+            scores = {1: 9.0, 3: 11.5, 4: 10.5, 10: 10.8, 12: 8.5}
+            return _measurement.RaceMeasurements(
+                tuple(scores.get(w, 20.0 + w) for w in widths), 0
+            )
+        return _measurement.RaceMeasurements(
+            tuple(8.5 if w == 12 else (10.0 + 0.05 * w) for w in widths), 0
+        )
+
+    monkeypatch.setattr(_measurement, "measure_race_steps", measure_screen)
+    with session(cache_dir, race_batch=3, compile_workers=0) as engine:
+        res1 = engine.prepare(
+            (
+                request(
+                    name="screen-reject",
+                    tuning=contract(default=3, values=tuple(range(1, 13))),
+                    benchmark=lambda state: PreparedCall(
+                        run=(lambda: (_ for _ in ()).throw(error))
+                        if state.value // 3 == 12
+                        else (lambda: state.value),
+                        produce=lambda: None,
+                    ),
+                ),
+            )
+        )
+        assert res1.rejected_candidates == 1
+        assert res1.benchmarked_candidates == 11
+        assert not engine._cache.records
+        rows = (
+            engine._race_progress_cache()
+            .connection.execute("SELECT key FROM races_v1")
+            .fetchall()
+        )
+        ckpt_key = rows[0][0]
+        ckpt1 = engine._race_progress_cache().load(ckpt_key)
+        assert ckpt1 is not None
+        assert len(ckpt1.measurements) == 11
+        assert ckpt1.playoff_done is True
+
+    assert any(not elim for _, elim in run1_batches)
+
+    # 2. Resume while width=12 still fails launch: batches_run == 0 and
+    # playoff_done is True, so the already-completed playoff is NOT rerun.
+    run2_batches = []
+
+    def measure_still_rejected(race, **kwargs):
+        widths = tuple(call.output // 3 for call in race.calls)
+        run2_batches.append((widths, kwargs.get("eliminate", True)))
+        yield
+        return _measurement.RaceMeasurements(tuple(10.0 for _ in widths), 0)
+
+    monkeypatch.setattr(_measurement, "measure_race_steps", measure_still_rejected)
+    with session(cache_dir, race_batch=3, compile_workers=0) as engine:
+        res2 = engine.prepare(
+            (
+                request(
+                    name="screen-reject",
+                    tuning=contract(default=3, values=tuple(range(1, 13))),
+                    benchmark=lambda state: PreparedCall(
+                        run=(lambda: (_ for _ in ()).throw(error))
+                        if state.value // 3 == 12
+                        else (lambda: state.value),
+                        produce=lambda: None,
+                    ),
+                ),
+            )
+        )
+        assert res2.rejected_candidates == 1
+        assert res2.restored_candidates == 11
+        assert res2.benchmarked_candidates == 0
+        assert not engine._cache.records
+    assert run2_batches == []
+
+    # 3. Resume once width=12 launches cleanly: the new ordinary batch resets
+    # playoff_done to False, triggers a fresh playoff, selects width=12, and caches.
+    run3_batches = []
+
+    def measure_recovered(race, **kwargs):
+        widths = tuple(call.output // 3 for call in race.calls)
+        eliminate = kwargs.get("eliminate", True)
+        run3_batches.append((widths, eliminate))
+        yield
+        if not eliminate:
+            scores = {1: 9.0, 3: 11.5, 4: 10.5, 10: 10.8, 12: 8.5}
+            return _measurement.RaceMeasurements(
+                tuple(scores.get(w, 20.0 + w) for w in widths), 0
+            )
+        return _measurement.RaceMeasurements(
+            tuple(8.5 if w == 12 else 9.0 for w in widths), 0
+        )
+
+    monkeypatch.setattr(_measurement, "measure_race_steps", measure_recovered)
+    with session(cache_dir, race_batch=3, compile_workers=0) as engine:
+        res3 = engine.prepare(
+            (
+                request(
+                    name="screen-reject",
+                    tuning=contract(default=3, values=tuple(range(1, 13))),
+                    benchmark=lambda state: PreparedCall(
+                        run=lambda: state.value, produce=lambda: None
+                    ),
+                ),
+            )
+        )
+        assert res3.selections["screen-reject"].config.width == 12
+        assert res3.rejected_candidates == 0
+        assert res3.benchmarked_candidates == 1
+        assert res3.restored_candidates == 11
+        assert engine._cache.records
+        ckpt3 = engine._race_progress_cache().load(ckpt_key)
+        assert ckpt3 is not None and ckpt3.playoff_done is True
+    assert len(run3_batches) == 2
+    assert run3_batches[0][1] is True
+    assert run3_batches[1][1] is False
+
+    # 4. Sharded TP playoff finalist rejection propagates rejected_count == 1
+    # on TuningRequirement and prevents SelectionCache publication on consolidation.
+    tp_dir = tmp_path / "sharded-playoff-reject"
+    width1_calls = [0]
+
+    def sharded_reject_benchmark(state):
+        def run():
+            if state.value // 3 == 1:
+                width1_calls[0] += 1
+                if width1_calls[0] >= 2:
+                    raise error
+            return state.value
+
+        return PreparedCall(run=run, produce=lambda: None)
+
+    def sharded_measure(race, **kwargs):
+        widths = tuple(call.output // 3 for call in race.calls)
+        eliminate = kwargs.get("eliminate", True)
+        yield
+        if not eliminate:
+            return _measurement.RaceMeasurements(
+                tuple(8.0 if w == 3 else 10.0 + 0.1 * w for w in widths), 0
+            )
+        return _measurement.RaceMeasurements(
+            tuple(
+                9.0 if w == 15 else (9.5 if w == 1 else 10.0 + 0.05 * w) for w in widths
+            ),
+            0,
+        )
+
+    monkeypatch.setattr(_measurement, "measure_race_steps", sharded_measure)
+    with session(tp_dir, race_batch=2, compile_workers=0) as engine:
+        engine.configure_tuning_shard(0, (0, 1))
+        job = engine.begin(
+            (
+                request(
+                    name="tp-reject",
+                    tuning=contract(default=3, values=tuple(range(1, 17))),
+                    benchmark=sharded_reject_benchmark,
+                ),
+            )
+        )
+        snap = job.advance().ready_cache
+        progress = job.advance(cache=(snap, snap))
+        while not progress.ready_tuning:
+            progress = job.advance()
+        contrib0 = progress.ready_tuning[0]
+        assert contrib0.rejected_count == 1
+        progress = job.advance(tuning=(contrib0,))
+        while not progress.done:
+            progress = job.advance()
+        res_tp = job.result()
+        assert res_tp.rejected_candidates == 1
         assert not engine._cache.records
