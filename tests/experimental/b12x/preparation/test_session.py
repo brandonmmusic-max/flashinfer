@@ -3540,3 +3540,189 @@ def test_effective_collective_rounds_consistent_across_measurement_collective_le
     assert checkpoint_keys[0] == checkpoint_keys[1]
     assert ledger_rounds == [15, 15]
     assert observed_measure_rounds and all(r == 15 for r in observed_measure_rounds)
+
+
+def test_matched_clock_playoff_corrects_drift_and_skips_short_races(
+    tmp_path, monkeypatch
+):
+    """Long (>3-batch) races run a matched-clock playoff; short races skip it."""
+    from b12x.preparation import _measurement
+
+    def make_benchmark():
+        return lambda state: PreparedCall(run=lambda: state.value, produce=lambda: None)
+
+    def install_timer(latency_fn):
+        recorded = []
+
+        def prepare(calls, **kwargs):
+            yield
+            return SimpleNamespace(
+                calls=calls,
+                close=lambda: None,
+                completed_rounds=0,
+                planned_rounds=0,
+                active_count=len(calls),
+                latest_round_us=(),
+            )
+
+        def measure(race, **kwargs):
+            batch_no = len(recorded) + 1
+            widths = tuple(call.output // 3 for call in race.calls)
+            eliminate = kwargs.get("eliminate", True)
+            recorded.append((widths, eliminate))
+            yield
+            return _measurement.RaceMeasurements(
+                tuple(latency_fn(batch_no, w, eliminate) for w in widths),
+                0,
+            )
+
+        monkeypatch.setattr(_measurement, "prepare_race_steps", prepare)
+        monkeypatch.setattr(_measurement, "measure_race_steps", measure)
+        return recorded
+
+    # 1. Short race (3 batches, 6 candidates at race_batch=2): no playoff.
+    short_batches = install_timer(lambda _b, w, _e: float(abs(w - 2) + 1))
+    with session(tmp_path / "short", race_batch=2, compile_workers=0) as engine:
+        res = engine.prepare(
+            (
+                request(
+                    name="short",
+                    tuning=contract(default=3, values=(1, 2, 3, 4, 5, 6)),
+                    benchmark=make_benchmark(),
+                ),
+            )
+        )
+        assert res.selections["short"].config.width == 2
+        assert res.benchmarked_candidates == 6
+    assert len(short_batches) == 3
+    assert all(elim is True for _, elim in short_batches)
+
+    # 2. Long race (4 batches, 12 candidates at race_batch=3): simulated
+    # mid-race clock drift crowns width=10 after batch 4, then matched-clock
+    # playoff re-races {champion=10, default=3, batch winners 1 and 4} and
+    # restores the truly fastest width=1.
+    def drift_latency(batch_no: int, width: int, eliminate: bool) -> float:
+        if not eliminate:
+            matched = {1: 9.5, 3: 11.5, 4: 10.5, 10: 10.8}
+            return matched.get(width, 20.0 + width)
+        if batch_no == 1:
+            return {1: 10.0, 2: 14.0, 3: 13.0}[width]
+        if batch_no == 2:
+            # Mid-race clock drop slows carried width=1 so width=4 takes lead.
+            return {1: 11.8, 4: 11.2, 5: 14.0, 6: 15.0}[width]
+        if batch_no == 3:
+            return {4: 11.0, 7: 13.5, 8: 14.5, 9: 15.5}[width]
+        return {4: 11.1, 10: 10.8, 11: 14.0, 12: 15.0}[width]
+
+    drift_batches = install_timer(drift_latency)
+    with session(tmp_path / "drift", race_batch=3, compile_workers=0) as engine:
+        res = engine.prepare(
+            (
+                request(
+                    name="drift",
+                    tuning=contract(default=3, values=tuple(range(1, 13))),
+                    benchmark=make_benchmark(),
+                ),
+            )
+        )
+        assert res.selections["drift"].config.width == 1
+        assert res.benchmarked_candidates == 12
+        assert res.coverage["drift"]["measured_count"] == 12
+    assert len(drift_batches) == 5
+    assert all(elim is True for _, elim in drift_batches[:4])
+    playoff_widths, playoff_elim = drift_batches[4]
+    assert playoff_elim is False
+    assert playoff_widths[0] == 10
+    assert set(playoff_widths) == {1, 3, 4, 10}
+
+    # 3. Exact tie in playoff breaks in favor of default.
+    def tie_latency(batch_no: int, width: int, eliminate: bool) -> float:
+        if not eliminate:
+            return 10.0 if width in (1, 3) else 15.0
+        return drift_latency(batch_no, width, eliminate)
+
+    tie_batches = install_timer(tie_latency)
+    with session(tmp_path / "tie", race_batch=3, compile_workers=0) as engine:
+        res = engine.prepare(
+            (
+                request(
+                    name="tie",
+                    tuning=contract(default=3, values=tuple(range(1, 13))),
+                    benchmark=make_benchmark(),
+                ),
+            )
+        )
+        assert res.selections["tie"].config.width == 3
+    assert len(tie_batches) == 5
+    assert tie_batches[4][1] is False
+
+    # 4. Checkpoint-resumed race counts restored_batches toward the >3 threshold:
+    # stop after 3 batches (9 of 12 measured), then resume for the final 1 batch
+    # (restored_batches=3 + batches_run=1 == 4 > 3) and confirm the playoff runs.
+    resumed_dir = tmp_path / "resumed"
+    interrupted_batches = []
+
+    def stop_after_three_prepare(calls, **kwargs):
+        yield
+        return SimpleNamespace(
+            calls=calls,
+            close=lambda: None,
+            completed_rounds=0,
+            planned_rounds=0,
+            active_count=len(calls),
+            latest_round_us=(),
+        )
+
+    with session(resumed_dir, race_batch=3, compile_workers=0) as engine:
+
+        def stop_after_three_measure(race, **kwargs):
+            batch_no = len(interrupted_batches) + 1
+            widths = tuple(call.output // 3 for call in race.calls)
+            eliminate = kwargs.get("eliminate", True)
+            if batch_no == 4:
+                engine.cancel_tuning()
+                yield
+                return _measurement.RaceMeasurements(tuple(1.0 for _ in widths), 0)
+            interrupted_batches.append((widths, eliminate))
+            yield
+            return _measurement.RaceMeasurements(
+                tuple(drift_latency(batch_no, w, eliminate) for w in widths),
+                0,
+            )
+
+        monkeypatch.setattr(
+            _measurement, "prepare_race_steps", stop_after_three_prepare
+        )
+        monkeypatch.setattr(
+            _measurement, "measure_race_steps", stop_after_three_measure
+        )
+        engine.prepare(
+            (
+                request(
+                    name="resumed",
+                    tuning=contract(default=3, values=tuple(range(1, 13))),
+                    benchmark=make_benchmark(),
+                ),
+            )
+        )
+    assert len(interrupted_batches) == 3
+
+    resumed_batches = install_timer(
+        lambda b, w, e: drift_latency(b + 3, w, e) if e else drift_latency(b, w, e)
+    )
+    with session(resumed_dir, race_batch=3, compile_workers=0) as engine:
+        res = engine.prepare(
+            (
+                request(
+                    name="resumed",
+                    tuning=contract(default=3, values=tuple(range(1, 13))),
+                    benchmark=make_benchmark(),
+                ),
+            )
+        )
+        assert res.selections["resumed"].config.width == 1
+        assert res.coverage["resumed"]["measured_count"] == 12
+    assert len(resumed_batches) == 2
+    assert resumed_batches[0][1] is True
+    assert resumed_batches[1][1] is False
+    assert set(resumed_batches[1][0]) == {1, 3, 4, 10}

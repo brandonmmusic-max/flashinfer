@@ -91,6 +91,12 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("b12x.preparation")
 
+# Races spanning more than three batches run a final matched-clock playoff over
+# at most four finalists ({champion, default, fastest batch winners}) so
+# mid-race thermal/clock drift cannot crown a slower late-batch configuration.
+_PLAYOFF_MIN_BATCHES = 3
+_PLAYOFF_MAX_CANDIDATES = 4
+
 
 class _CandidateLaunchRejected(Exception):
     """A trial could not launch, but its resources were safely released."""
@@ -3062,6 +3068,11 @@ class PreparationJob:
             raise ValueError("race checkpoint contains candidates outside its shard")
         self._restored += len(measurements)
         self._candidates_prepared = len(measurements)
+        restored_batches = (
+            (len(measurements) + self.session.race_batch - 1) // self.session.race_batch
+            if measurements
+            else 0
+        )
         remaining = [item for item in local_candidates if item[0] not in measurements]
         best_index = None if checkpoint is None else checkpoint.champion
         ledger = RaceLedger(
@@ -3121,6 +3132,11 @@ class PreparationJob:
         completed = False
         promoted_required: set[int] = set()
         in_pending_promoted = 0
+        batches_run = 0
+        min_latencies_us: dict[int, float] = {
+            index: float(latency) for index, latency in measurements.items()
+        }
+        batch_winners: list[int] = [best_index] if best_index is not None else []
 
         def _first_ready_pos(prefetched):
             if prefetched:
@@ -3365,6 +3381,15 @@ class PreparationJob:
                         trials, measurement.latencies_us, strict=True
                     )
                 )
+                batches_run += 1
+                for trial, latency in zip(
+                    trials, measurement.latencies_us, strict=True
+                ):
+                    latency_f = float(latency)
+                    previous = min_latencies_us.get(trial.index)
+                    if previous is None or latency_f < previous:
+                        min_latencies_us[trial.index] = latency_f
+                batch_winners.append(best_index)
                 ledger.batch(
                     self._batch_index,
                     trials,
@@ -3400,6 +3425,189 @@ class PreparationJob:
                     winner=champion.index,
                 )
                 yield from self._pump_pipeline(obligation)
+            if (
+                batches_run > 0
+                and (batches_run + restored_batches) > _PLAYOFF_MIN_BATCHES
+                and champion is not None
+                and not self.session._stop.is_set()
+            ):
+                default_payload = request.plan.contract.config_payload(
+                    obligation.configuration.default
+                )
+                default_index = None
+                for index, (_, cand_config) in local_candidates:
+                    if self._payload(obligation, cand_config) == default_payload:
+                        default_index = index
+                        break
+                playoff_limit = min(
+                    _PLAYOFF_MAX_CANDIDATES, self.session.race_batch + 1
+                )
+                playoff_indices = [champion.index]
+                if (
+                    default_index is not None
+                    and default_index in measurements
+                    and default_index not in playoff_indices
+                    and len(playoff_indices) < playoff_limit
+                ):
+                    playoff_indices.append(default_index)
+                if len(playoff_indices) < playoff_limit:
+                    ranked_winners = sorted(
+                        {
+                            index
+                            for index in batch_winners
+                            if index in min_latencies_us
+                            and index not in playoff_indices
+                        },
+                        key=lambda index: (min_latencies_us[index], index),
+                    )
+                    for index in ranked_winners:
+                        playoff_indices.append(index)
+                        if len(playoff_indices) >= playoff_limit:
+                            break
+                if len(playoff_indices) < playoff_limit:
+                    ranked_other = sorted(
+                        (
+                            index
+                            for index in min_latencies_us
+                            if index not in playoff_indices
+                        ),
+                        key=lambda index: (min_latencies_us[index], index),
+                    )
+                    for index in ranked_other:
+                        playoff_indices.append(index)
+                        if len(playoff_indices) >= playoff_limit:
+                            break
+                if len(playoff_indices) >= 2:
+                    self._phase = "preparing candidates"
+                    playoff_trials = [champion]
+                    for index in playoff_indices[1:]:
+                        if self.session._stop.is_set():
+                            return None
+                        assignment, config = obligation.candidates[index]
+                        cand_programs = obligation.programs[
+                            self._payload(obligation, config)
+                        ]
+                        if not self._programs_available(cand_programs):
+                            wait_started = time.perf_counter()
+                            try:
+                                yield from self._compile(
+                                    obligation, config, required=True
+                                )
+                                ready = yield from self._wait_for_programs(
+                                    cand_programs,
+                                    obligation,
+                                    stop_on_cancel=True,
+                                    recheck_ready=True,
+                                )
+                            finally:
+                                ledger.add_phase(
+                                    "compile", time.perf_counter() - wait_started
+                                )
+                            if not ready:
+                                return None
+                        if self.session._stop.is_set():
+                            return None
+                        try:
+                            trial = yield from self._trial(
+                                obligation, index, assignment, config
+                            )
+                        except _CandidateLaunchRejected:
+                            continue
+                        if trial is None:
+                            return None
+                        live.append(trial)
+                        self._candidates_prepared -= 1
+                        playoff_trials.append(trial)
+                    if len(playoff_trials) >= 2:
+                        self._batch_index += 1
+                        self._batch_candidates = len(playoff_trials)
+                        self._completed_rounds = self._total_rounds = (
+                            self._active_count
+                        ) = 0
+                        self._latest_round_us = ()
+                        self._timing.record(
+                            "batch_begin",
+                            request=request.name,
+                            batch=self._batch_index,
+                            candidate_indices=[trial.index for trial in playoff_trials],
+                            carried_champion=champion.index,
+                            local_candidates=len(local_candidates),
+                            remaining=0,
+                            playoff=True,
+                        )
+                        measure_started = time.perf_counter()
+                        measurement = yield from self._measure(
+                            playoff_trials,
+                            champion=True,
+                            eliminate=False,
+                            sample_observer=ledger.observer(playoff_trials),
+                        )
+                        if measurement is None:
+                            return None
+                        best = min(
+                            range(len(playoff_trials)),
+                            key=lambda position: (
+                                measurement.latencies_us[position],
+                                playoff_trials[position].index,
+                            ),
+                        )
+                        if default_index is not None:
+                            default_pos = next(
+                                (
+                                    position
+                                    for position, trial in enumerate(playoff_trials)
+                                    if trial.index == default_index
+                                ),
+                                None,
+                            )
+                            if (
+                                default_pos is not None
+                                and measurement.latencies_us[best]
+                                >= measurement.latencies_us[default_pos]
+                            ):
+                                best = default_pos
+                        best_index = playoff_trials[best].index
+                        measurements.update(
+                            (trial.index, float(latency))
+                            for trial, latency in zip(
+                                playoff_trials, measurement.latencies_us, strict=True
+                            )
+                        )
+                        ledger.batch(
+                            self._batch_index,
+                            playoff_trials,
+                            measurement,
+                            champion=champion,
+                            winner=best_index,
+                            seconds=time.perf_counter() - measure_started,
+                        )
+                        if cache is not None:
+                            with self._timing.span("race_checkpoint"):
+                                cache.save(
+                                    checkpoint_key,
+                                    RaceCheckpoint(measurements, best_index),
+                                )
+                        self._overlaps += measurement.overlapped_samples
+                        with self._timing.span("trial_release"):
+                            for position, trial in enumerate(playoff_trials):
+                                if position != best:
+                                    trial.close()
+                                    live.remove(trial)
+                        champion = playoff_trials[best]
+                        champion.latency_us = float(measurement.latencies_us[best])
+                        with self._timing.span("trial_reclamation"):
+                            self._program_cache.clear()
+                            if self.session.reclaim_programs_enabled:
+                                evict_unretained(())
+                        self._timing.record(
+                            "batch_end",
+                            request=request.name,
+                            batch=self._batch_index,
+                            candidate_indices=[trial.index for trial in playoff_trials],
+                            latencies_us=list(measurement.latencies_us),
+                            winner=champion.index,
+                            playoff=True,
+                        )
             obligation.coverage["measured_count"] = len(measurements)
             if cache is not None and best_index is not None:
                 ledger.commit(
