@@ -305,6 +305,59 @@ def static_router_min_grid(num_experts: int) -> int:
     return 160 if int(num_experts) == 384 else 120
 
 
+HIGH_SM_WIDE_INTER9_MIN_GRID_CTAS = 256
+
+
+def resolve_high_sm_fc1_split_k_cutoffs(
+    inter_half_tiles: int,
+    grid_ctas: int,
+) -> Tuple[int, int]:
+    """Return ``(sk1_mid_max_ng, sk2_high_max_ng)`` cutoffs for high-SM dynamic FC1 split-K.
+
+    For ``inter_half_tiles == 9`` (``intermediate == 576``) on wide persistent grids
+    (``grid_ctas >= 256``, such as 170-SM or 188-SM SM120 at ``ctas_per_sm=2``),
+    returns ``(21, 47)`` so ``ng in 22..47`` keeps ``sk = 2`` (396..846 half-K
+    tasks: avoiding underfilled single-wave ``sk = 1`` at ``ng = 22..31`` while
+    retaining 3 half-K waves over 2 full-K waves at ``ng = 42..47``) and
+    ``ng >= 48`` uses ``sk = 1``. Smaller grids (such as 84-SM ``grid_ctas=168``
+    or ``ctas_per_sm=1`` ``grid_ctas=188``) and other ``inter_half_tiles`` values
+    keep the baseline ``(31, 47)`` cutoffs.
+    """
+    if (
+        int(inter_half_tiles) == 9
+        and int(grid_ctas) >= HIGH_SM_WIDE_INTER9_MIN_GRID_CTAS
+    ):
+        return (21, 47)
+    return (31, 47)
+
+
+def select_high_sm_fc1_split_k(
+    ng: int,
+    *,
+    num_experts: int,
+    inter_half_tiles: int,
+    grid_ctas: int,
+) -> int:
+    """Evaluate the high-SM dynamic FC1 split-K factor for ``ng`` active expert groups."""
+    sk1_mid_max_ng, sk2_high_max_ng = resolve_high_sm_fc1_split_k_cutoffs(
+        inter_half_tiles, grid_ctas
+    )
+    ng_i = int(ng)
+    if int(num_experts) != 384 and ng_i <= 7:
+        return 10
+    if ng_i <= 12:
+        return 5
+    if ng_i <= 15:
+        return 2
+    if ng_i <= 21:
+        return 4
+    if sk1_mid_max_ng > 21 and ng_i <= sk1_mid_max_ng:
+        return 1
+    if ng_i <= sk2_high_max_ng:
+        return 2
+    return 1
+
+
 def default_oa_for_intermediate(intermediate: int) -> int:
     """Return canonical attention-output projection dim OA for TP=2 (1152->4096), TP=3 (768->3072), or TP=4 (576->2048)."""
     inter = int(intermediate)

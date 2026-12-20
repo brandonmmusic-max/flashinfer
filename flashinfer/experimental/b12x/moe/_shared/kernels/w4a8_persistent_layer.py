@@ -146,6 +146,7 @@ from .persistent_layer._layout import (
     persistent_layer_workspace_nbytes,
     require_persistent_min_compute_sms,
     resolve_cuda_device_index,
+    resolve_high_sm_fc1_split_k_cutoffs,
     resolve_layer_max_rows,
     resolve_persistent_sm_count,
     static_router_min_grid,
@@ -168,6 +169,7 @@ from .persistent_layer._push_v2 import (
     push_v2_inbox_ctrl_offset,
     push_v2_inbox_nbytes,
     push_v2_slot_nbytes,
+    resolve_push_v2_two_shot_mins,
     select_peer_base,
 )
 from .w4a8_persistent_ffn import (
@@ -202,8 +204,8 @@ class W4A8PersistentLayerMegakernel(W4A8PersistentFFNMegakernel):
         csf_inline: bool = False,
         world_size: int = 1,
         fuse_post_mhc: bool = False,
-        two_shot_w0_min: int = PUSH_V2_TWO_SHOT_W0_MIN_M,
-        two_shot_w1_min: int = PUSH_V2_TWO_SHOT_W1_MIN_M,
+        two_shot_w0_min: int | None = None,
+        two_shot_w1_min: int | None = None,
         inbox_max_rows: int | None = None,
         weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
     ):
@@ -269,8 +271,11 @@ class W4A8PersistentLayerMegakernel(W4A8PersistentFFNMegakernel):
 
         self.world_size = world_size
         self.fuse_post_mhc = bool(fuse_post_mhc)
-        self.two_shot_w0_min = int(two_shot_w0_min)
-        self.two_shot_w1_min = int(two_shot_w1_min)
+        self.two_shot_w0_min, self.two_shot_w1_min = resolve_push_v2_two_shot_mins(
+            world_size=world_size,
+            two_shot_w0_min=two_shot_w0_min,
+            two_shot_w1_min=two_shot_w1_min,
+        )
         self.inbox_max_rows = int(
             max_rows if inbox_max_rows is None else inbox_max_rows
         )
@@ -442,6 +447,10 @@ class W4A8PersistentLayerMegakernel(W4A8PersistentFFNMegakernel):
         self.use_static_router_partition = (not self.full_tail) and self.max_tgs == 1
         self.use_cooperative_phase0_router = False
         self.use_low_sm_fc1_split_k = False
+        (
+            self.fc1_sk1_mid_max_ng,
+            self.fc1_sk2_high_max_ng,
+        ) = resolve_high_sm_fc1_split_k_cutoffs(self.inter_half_tiles, self.grid_ctas)
 
     @cute.jit
     def __call__(
@@ -1325,6 +1334,7 @@ class W4A8PersistentLayerMegakernel(W4A8PersistentFFNMegakernel):
                                 span=self.span,
                                 log2_span=self.log2_span,
                                 inter_half_tiles=self.inter_half_tiles,
+                                grid_ctas=self.grid_ctas,
                                 score_func=self.score_func,
                                 ws_off_router_logits=self._ws_off_router_logits,
                                 ws_off_router_arrive=self._ws_off_router_arrive,
@@ -1365,6 +1375,7 @@ class W4A8PersistentLayerMegakernel(W4A8PersistentFFNMegakernel):
                             span=self.span,
                             log2_span=self.log2_span,
                             inter_half_tiles=self.inter_half_tiles,
+                            grid_ctas=self.grid_ctas,
                             score_func=self.score_func,
                             ws_off_router_logits=self._ws_off_router_logits,
                             ws_off_router_arrive=self._ws_off_router_arrive,
@@ -1508,6 +1519,7 @@ class W4A8PersistentLayerMegakernel(W4A8PersistentFFNMegakernel):
                                 span=self.span,
                                 log2_span=self.log2_span,
                                 inter_half_tiles=self.inter_half_tiles,
+                                grid_ctas=self.grid_ctas,
                                 score_func=self.score_func,
                                 ws_off_router_logits=self._ws_off_router_logits,
                                 ws_off_router_arrive=self._ws_off_router_arrive,
@@ -1588,6 +1600,7 @@ class W4A8PersistentLayerMegakernel(W4A8PersistentFFNMegakernel):
                                 span=self.span,
                                 log2_span=self.log2_span,
                                 inter_half_tiles=self.inter_half_tiles,
+                                grid_ctas=self.grid_ctas,
                                 score_func=self.score_func,
                                 ws_off_router_logits=self._ws_off_router_logits,
                                 ws_off_router_arrive=self._ws_off_router_arrive,
@@ -1808,7 +1821,7 @@ def _compile_w4a8_persistent_layer_cached(
             Float32(0.0),  # pm_min_amax
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "moe.w4a8.persistent_layer", 42, key
+                "moe.w4a8.persistent_layer", 43, key
             ),
         )
         # Eagerly materialize CUDA module on this device before multi-GPU collective launch
@@ -1858,8 +1871,8 @@ def compile_w4a8_persistent_layer(
     csf_inline: bool = False,
     world_size: int = 1,
     fuse_post_mhc: bool = False,
-    two_shot_w0_min: int = PUSH_V2_TWO_SHOT_W0_MIN_M,
-    two_shot_w1_min: int = PUSH_V2_TWO_SHOT_W1_MIN_M,
+    two_shot_w0_min: int | None = None,
+    two_shot_w1_min: int | None = None,
     inbox_max_rows: int | None = None,
     weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
     device: torch.device | int | None = None,
@@ -1873,6 +1886,11 @@ def compile_w4a8_persistent_layer(
     oa_dim = default_oa_for_intermediate(intermediate) if oa is None else int(oa)
     resolved_inbox_rows = int(max_rows if inbox_max_rows is None else inbox_max_rows)
     resolved_pack = normalize_w4a8_weight_pack(weight_pack)
+    resolved_w0_min, resolved_w1_min = resolve_push_v2_two_shot_mins(
+        world_size=world_size,
+        two_shot_w0_min=two_shot_w0_min,
+        two_shot_w1_min=two_shot_w1_min,
+    )
     return _compile_w4a8_persistent_layer_cached(
         device_index,
         str(mode),
@@ -1889,8 +1907,8 @@ def compile_w4a8_persistent_layer(
         bool(csf_inline),
         int(world_size),
         bool(fuse_post_mhc),
-        int(two_shot_w0_min),
-        int(two_shot_w1_min),
+        resolved_w0_min,
+        resolved_w1_min,
         resolved_inbox_rows,
         resolved_pack,
     )
@@ -1967,8 +1985,8 @@ def launch_w4a8_persistent_layer(
     allreduce_peer_ptrs: Sequence[int | torch.Tensor] | torch.Tensor | None = None,
     rank: int = 0,
     world_size: int = 1,
-    two_shot_w0_min: int = PUSH_V2_TWO_SHOT_W0_MIN_M,
-    two_shot_w1_min: int = PUSH_V2_TWO_SHOT_W1_MIN_M,
+    two_shot_w0_min: int | None = None,
+    two_shot_w1_min: int | None = None,
     inbox_max_rows: int | None = None,
     # Optional fused Post-FFN mHC & next-layer RMSNorm + MXFP8 quant (J_PN)
     pm_resid1: torch.Tensor | None = None,
@@ -2204,6 +2222,11 @@ def launch_w4a8_persistent_layer(
     eff_pm_norm_eps = norm_eps if pm_norm_eps is None else float(pm_norm_eps)
 
     resolved_pack = normalize_w4a8_weight_pack(weight_pack)
+    resolved_w0_min, resolved_w1_min = resolve_push_v2_two_shot_mins(
+        world_size=world_size,
+        two_shot_w0_min=two_shot_w0_min,
+        two_shot_w1_min=two_shot_w1_min,
+    )
     if compiled is None:
         compiled = compile_w4a8_persistent_layer(
             mode=mode,
@@ -2220,8 +2243,8 @@ def launch_w4a8_persistent_layer(
             csf_inline=csf_inline,
             world_size=world_size,
             fuse_post_mhc=fuse_post_mhc,
-            two_shot_w0_min=two_shot_w0_min,
-            two_shot_w1_min=two_shot_w1_min,
+            two_shot_w0_min=resolved_w0_min,
+            two_shot_w1_min=resolved_w1_min,
             inbox_max_rows=inbox_max_rows,
             weight_pack=resolved_pack,
             device=combined_out.device,
@@ -2241,8 +2264,8 @@ def launch_w4a8_persistent_layer(
             "fuse_post_mhc": bool(fuse_post_mhc),
             "score_func": str(score_func),
             "use_pdl": bool(use_pdl),
-            "two_shot_w0_min": int(two_shot_w0_min),
-            "two_shot_w1_min": int(two_shot_w1_min),
+            "two_shot_w0_min": int(resolved_w0_min),
+            "two_shot_w1_min": int(resolved_w1_min),
             "weight_pack": str(resolved_pack),
         }
         if sm_count is not None:

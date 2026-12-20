@@ -94,6 +94,7 @@ from .persistent_layer._layout import (
     materialize_default_executor,
     require_persistent_min_compute_sms,
     resolve_cuda_device_index,
+    resolve_high_sm_fc1_split_k_cutoffs,
     resolve_layer_max_rows,
     resolve_persistent_sm_count,
     static_router_min_grid,
@@ -864,6 +865,10 @@ class W4A8PersistentFFNMegakernel:
         self.use_low_sm_fc1_split_k = (
             not self.full_tail
         ) and self.grid_ctas < static_min_grid
+        (
+            self.fc1_sk1_mid_max_ng,
+            self.fc1_sk2_high_max_ng,
+        ) = resolve_high_sm_fc1_split_k_cutoffs(self.inter_half_tiles, self.grid_ctas)
 
     def _init_smem_meta_offsets(self, meta_off: int) -> None:
         self._smem_meta_off = meta_off
@@ -3835,12 +3840,21 @@ class W4A8PersistentFFNMegakernel:
                                         sk_val = Int32(2)
                                     elif ng_val <= Int32(21):
                                         sk_val = Int32(4)
-                                    elif ng_val <= Int32(31):
-                                        sk_val = Int32(1)
-                                    elif ng_val <= Int32(47):
-                                        sk_val = Int32(2)
                                     else:
-                                        sk_val = Int32(1)
+                                        if cutlass.const_expr(
+                                            self.fc1_sk1_mid_max_ng > 21
+                                        ):
+                                            if ng_val <= Int32(self.fc1_sk1_mid_max_ng):
+                                                sk_val = Int32(1)
+                                            elif ng_val <= Int32(
+                                                self.fc1_sk2_high_max_ng
+                                            ):
+                                                sk_val = Int32(2)
+                                        else:
+                                            if ng_val <= Int32(
+                                                self.fc1_sk2_high_max_ng
+                                            ):
+                                                sk_val = Int32(2)
                                 st_global_i32(
                                     ws_base + Int64(self._ws_off_fc1_split_k), sk_val
                                 )
@@ -7349,7 +7363,7 @@ def _compile_w4a8_persistent_ffn_cached(
             Float32(1e-6),  # pm_norm_eps
             Float32(0.0),  # pm_min_amax
             current_cuda_stream(),
-            compile_spec=KernelCompileSpec.from_key("moe.w4a8.persistent_ffn", 43, key),
+            compile_spec=KernelCompileSpec.from_key("moe.w4a8.persistent_ffn", 44, key),
         )
         # Eagerly materialize device CUDA module on this rank's context so concurrent
         # multi-GPU Push-v2 launches never trigger lazy cuModuleLoadData context syncs.
