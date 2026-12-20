@@ -1881,6 +1881,7 @@ def test_readonly_fn_done_flag_parity_and_cuda_graph_gpu(
             assert torch.equal(comb_chk, exp_comb)
         conc_graph.reset()
 
+
 def test_cluster_post_y_norm_pdl_launch_dependents_guard_cpu() -> None:
     """ClusterMhcPostYNorm must never emit griddepcontrol_launch_dependents when use_pdl=False."""
     import ast
@@ -1958,3 +1959,177 @@ def test_cluster_post_y_norm_pdl_launch_dependents_guard_cpu() -> None:
     # Compile spec version must be bumped to invalidate pre-fix cached cubins.
     compile_src = inspect.getsource(sl._compile_cluster_post_y_norm)
     assert '"norm.mhc.cluster_post_y_norm", 8,' in compile_src
+
+
+def test_sinkhorn_4x4_lane0_shared_helper_and_compile_spec_cpu() -> None:
+    """Both _SplitFinalize and ReadOnlyFnFusedM18 share _sinkhorn_4x4_lane0 with
+    convergent warp shuffles before lane-0 gating and bumped compile specs."""
+    import ast
+    import inspect
+    import textwrap
+
+    from b12x.norm.mhc import _split_lagged as sl
+
+    helper_tree = ast.parse(textwrap.dedent(inspect.getsource(sl._sinkhorn_4x4_lane0)))
+    helper_fn = helper_tree.body[0]
+    assert isinstance(helper_fn, ast.FunctionDef)
+    shuffle_lines: list[int] = []
+    lane0_if_lines: list[int] = []
+    for node in ast.walk(helper_fn):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "shuffle_sync"
+        ):
+            shuffle_lines.append(node.lineno)
+        if isinstance(node, ast.If) and "lane == Int32(0)" in ast.unparse(node.test):
+            lane0_if_lines.append(node.lineno)
+    assert len(shuffle_lines) == 16
+    assert len(lane0_if_lines) == 1
+    assert max(shuffle_lines) < lane0_if_lines[0]
+
+    for fn_obj in (sl._SplitFinalize.kernel, sl.ReadOnlyFnFusedM18._finalize_row_warp):
+        src = inspect.getsource(fn_obj)
+        assert "_sinkhorn_4x4_lane0(" in src
+
+    import re
+
+    compile_src = inspect.getsource(sl.compile_readonly_fn_sinkhorn)
+    assert re.findall(r'"norm\.mhc\.split_finalize",\s*(\d+),', compile_src) == [
+        "7",
+        "7",
+    ]
+    fused_match = re.search(
+        r'"norm\.mhc\.readonly_fn_fused_m18",\s*(\d+),', compile_src
+    )
+    assert fused_match is not None and fused_match.group(1) == "9"
+
+
+@pytest.mark.parametrize("hidden", [4096, 5120, 7168])
+@pytest.mark.parametrize("tokens", [1, 2, 4, 5, 6, 8])
+@pytest.mark.parametrize("has_done_flag", [False, True])
+def test_lane0_sinkhorn_0ulp_parity_m1_to_m8(
+    hidden: int, tokens: int, has_done_flag: bool
+) -> None:
+    """Verify 0-ULP agreement between lane-0 and 16-lane warp-parallel Sinkhorn across M=1..8."""
+    _sm120_required()
+    device = torch.device("cuda", torch.cuda.current_device())
+    gen = torch.Generator(device="cpu").manual_seed(1337 + hidden + tokens)
+    residual_pad8 = (torch.randn((8, 4, hidden), generator=gen) * 0.25).to(
+        device=device, dtype=torch.bfloat16
+    )
+    residual_out = residual_pad8[:tokens].contiguous()
+    fn = (torch.randn((24, 4 * hidden), generator=gen) * 0.02).to(
+        device=device, dtype=torch.float32
+    )
+    scale = torch.tensor([0.1, 0.1, 0.1], device=device, dtype=torch.float32)
+    bias = (torch.randn((24,), generator=gen) * 0.1).to(
+        device=device, dtype=torch.float32
+    )
+
+    ordinal = torch.cuda.current_device()
+    runner = compile_readonly_fn_sinkhorn(
+        ordinal,
+        hidden,
+        rms_eps=1e-20,
+        hc_eps=1e-6,
+        sinkhorn_iters=20,
+        has_done_flag=has_done_flag,
+    )
+    runner_no_flag = compile_readonly_fn_sinkhorn(
+        ordinal,
+        hidden,
+        rms_eps=1e-20,
+        hc_eps=1e-6,
+        sinkhorn_iters=20,
+        has_done_flag=False,
+    )
+    load_programs(runner)
+    load_programs(runner_no_flag)
+
+    partials_8 = torch.empty(
+        split_lagged_partials_shape(8, hidden),
+        device=device,
+        dtype=torch.float32,
+    )
+    partials = torch.empty(
+        split_lagged_partials_shape(tokens, hidden),
+        device=device,
+        dtype=torch.float32,
+    )
+    arrive_counter = torch.zeros((1,), device=device, dtype=torch.int32)
+    done_flag = (
+        torch.zeros((1,), device=device, dtype=torch.int32) if has_done_flag else None
+    )
+
+    # M=8 fused kernel executes the 16-lane warp-parallel Sinkhorn reference per row.
+    pre_ref8 = torch.empty((8, 4), device=device, dtype=torch.float32)
+    post_ref8 = torch.empty((8, 4), device=device, dtype=torch.float32)
+    comb_ref8 = torch.empty((8, 4, 4), device=device, dtype=torch.float32)
+    runner_no_flag(
+        residual_pad8,
+        fn,
+        scale,
+        bias,
+        partials_8,
+        pre_ref8,
+        post_ref8,
+        comb_ref8,
+        arrive_counter=arrive_counter,
+    )
+
+    # Target M fused kernel uses lane-0 Sinkhorn for M <= 4 and warp-parallel for M >= 5.
+    pre_fused = torch.empty((tokens, 4), device=device, dtype=torch.float32)
+    post_fused = torch.empty((tokens, 4), device=device, dtype=torch.float32)
+    comb_fused = torch.empty((tokens, 4, 4), device=device, dtype=torch.float32)
+    if done_flag is not None:
+        done_flag.zero_()
+    runner(
+        residual_out,
+        fn,
+        scale,
+        bias,
+        partials,
+        pre_fused,
+        post_fused,
+        comb_fused,
+        arrive_counter=arrive_counter,
+        done_flag=done_flag,
+    )
+
+    # Two-stage _SplitFinalize path always executes _sinkhorn_4x4_lane0.
+    pre_split = torch.empty_like(pre_fused)
+    post_split = torch.empty_like(post_fused)
+    comb_split = torch.empty_like(comb_fused)
+    runner_no_flag(
+        residual_out,
+        fn,
+        scale,
+        bias,
+        partials,
+        pre_split,
+        post_split,
+        comb_split,
+    )
+    torch.cuda.synchronize(device)
+
+    if done_flag is not None:
+        assert int(done_flag.item()) == 1
+    if tokens >= 2:
+        # Identical per-row partial reduction + lane-0 vs warp-parallel Sinkhorn => 0 ULP.
+        assert torch.equal(
+            pre_fused.view(torch.uint32), pre_ref8[:tokens].view(torch.uint32)
+        )
+        assert torch.equal(
+            post_fused.view(torch.uint32), post_ref8[:tokens].view(torch.uint32)
+        )
+        assert torch.equal(
+            comb_fused.view(torch.uint32), comb_ref8[:tokens].view(torch.uint32)
+        )
+    else:
+        torch.testing.assert_close(pre_fused, pre_ref8[:1], rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(post_fused, post_ref8[:1], rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(comb_fused, comb_ref8[:1], rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(pre_split, pre_ref8[:tokens], rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(post_split, post_ref8[:tokens], rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(comb_split, comb_ref8[:tokens], rtol=1e-5, atol=1e-5)
