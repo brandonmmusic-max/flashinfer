@@ -1877,6 +1877,7 @@ def test_sm121_plain_decode_a16_default_parity_and_cuda_graph(
     [
         ("prequantized", 4, 5120, 3072),
         ("plain", 4, 3712, 4096),
+        ("plain", 4, 4096, 6016),
     ],
 )
 def test_sm121_prefill_128x256_default_parity_and_cuda_graph(
@@ -1885,7 +1886,7 @@ def test_sm121_prefill_128x256_default_parity_and_cuda_graph(
     hidden: int,
     m_rows: int,
 ) -> None:
-    """Unmocked SM121 Prefill128x256 default_config matches (128, 128) baseline and replays in CUDAGraph."""
+    """Unmocked SM120/SM121 Prefill128x256 default_config matches (128, 128) baseline and replays in CUDAGraph."""
     require_b12x()
     device = torch.device("cuda", torch.cuda.current_device())
     torch.manual_seed(20261214 + m_rows + hidden)
@@ -1931,6 +1932,7 @@ def test_sm121_prefill_128x256_default_parity_and_cuda_graph(
     plan_default = wo.plan(caps, invocation=inv)
     plan_ref = wo.plan(caps, invocation=inv)
 
+    from b12x._lib.dense_gemm.config import _is_high_sm_sm120_device
     from b12x.preparation import detect_device, require_prepared
 
     dev_id = detect_device(device).identity
@@ -1942,6 +1944,17 @@ def test_sm121_prefill_128x256_default_parity_and_cuda_graph(
         assert default_cfg.wo_b_tile_k == 64
         assert default_cfg.wo_a_prefill_variant == "v15_241_dp"
         assert default_cfg.wo_b_prefill_variant == "v15_241_dp"
+    elif _is_high_sm_sm120_device(dev_id) and hidden >= 4096:
+        assert default_cfg.wo_a_mma_tiler_mn == (128, 256)
+        assert default_cfg.wo_b_mma_tiler_mn == (128, 256)
+        assert default_cfg.wo_a_tile_k == 64
+        assert default_cfg.wo_b_tile_k == 64
+        if m_rows == 6016 and dev_id.sm_count == 188:
+            assert default_cfg.wo_a_prefill_variant == "v15_241_dp"
+            assert default_cfg.wo_b_prefill_variant == "v15_241_dp"
+        else:
+            assert default_cfg.wo_a_prefill_variant in ("v15_241_sk", "v15_241_dp")
+            assert default_cfg.wo_b_prefill_variant in ("v15_241_sk", "v15_241_dp")
 
     ref_cfg = wo.WoProjectionConfig(
         wo_a_mma_tiler_mn=(128, 128),
@@ -2144,18 +2157,27 @@ def test_sm120_inv_rope_decode_m24_m25_m32_default_parity_and_cuda_graph(
     plan_default = wo.plan(caps, invocation=inv)
     plan_ref = wo.plan(caps, invocation=inv)
 
+    from b12x._lib.dense_gemm.config import _is_high_sm_sm120_device
     from b12x.preparation import detect_device, require_prepared
 
     dev_id = detect_device(device).identity
     default_cfg = plan_default.contract.default_config(plan_default.query, dev_id)
     expected_tile_n = 32 if m_rows >= 25 else 16
-    if dev_id.compute_capability == (12, 0) and dev_id.sm_count > 64:
+    if _is_high_sm_sm120_device(dev_id):
         assert default_cfg == wo.WoProjectionConfig(
             backend="a16_tc_gemv",
             decode_tile_n=expected_tile_n,
             wo_a_split_k=2 if m_rows >= 25 else 1,
             wo_a_warps=8,
             wo_b_warps=8 if m_rows >= 25 else 4,
+        )
+    elif dev_id.compute_capability == (12, 0):
+        assert default_cfg == wo.WoProjectionConfig(
+            backend="a16_tc_gemv",
+            decode_tile_n=expected_tile_n,
+            wo_a_split_k=1,
+            wo_a_warps=4,
+            wo_b_warps=4,
         )
     ref_cfg = wo.WoProjectionConfig(
         backend="a16_tc_gemv",

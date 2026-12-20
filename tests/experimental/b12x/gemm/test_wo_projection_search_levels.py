@@ -275,7 +275,11 @@ def test_a16_split_k_flags_zeroed_on_current_stream_when_stream_none(
 
 def test_sm121_a16_tc_gemv_defaults_and_sm120_preservation():
     gb10 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+    rtx_5090 = DeviceIdentity("nvidia", (12, 0), 170, "NVIDIA GeForce RTX 5090")
+    sm120_128 = DeviceIdentity("nvidia", (12, 0), 128, "SM120 128-SM Boundary")
+    sm120_127 = DeviceIdentity("nvidia", (12, 0), 127, "SM120 127-SM Boundary")
     rtx_5080 = DeviceIdentity("nvidia", (12, 0), 84, "NVIDIA GeForce RTX 5080")
+    sm120_low_sm = DeviceIdentity("nvidia", (12, 0), 48, "SM120 48-SM Green Context")
 
     def inv_q(groups, rank, hidden, max_tokens, group_width=4096):
         return WoProjectionQuery(
@@ -305,7 +309,8 @@ def test_sm121_a16_tc_gemv_defaults_and_sm120_preservation():
     )
 
     # M = 9..24 keeps wo_a_warps=8, wo_b_warps=4, and wo_b_split_k=2 (K_b >= 2048) on SM121;
-    # non-low-SM SM120 uses decode_tile_n=16, wo_a_split_k=1, wo_a_warps=8, wo_b_warps=4 across M = 9..24.
+    # high-SM SM120 (sm_count >= 128) uses decode_tile_n=16, wo_a_split_k=1, wo_a_warps=8,
+    # wo_b_warps=4 across M = 9..24.
     for tokens in (9, 12, 16, 20, 24):
         q_mid = inv_q(2, 1024, 5120, tokens)
         assert TUNING.default_config(q_mid, gb10) == WoProjectionConfig(
@@ -316,17 +321,21 @@ def test_sm121_a16_tc_gemv_defaults_and_sm120_preservation():
             wo_a_warps=8,
             wo_b_warps=4,
         )
-        for sm120 in (DEVICE, rtx_5080):
-            assert TUNING.default_config(q_mid, sm120) == WoProjectionConfig(
+        for sm120 in (DEVICE, rtx_5090, sm120_128):
+            expected_high = WoProjectionConfig(
                 backend="a16_tc_gemv",
                 decode_tile_n=16,
                 wo_a_split_k=1,
                 wo_a_warps=8,
                 wo_b_warps=4,
             )
+            got_high = TUNING.default_config(q_mid, sm120)
+            assert got_high == expected_high
+            TUNING.validate_config(q_mid, got_high, sm120)
+            assert got_high in {c for _, c in TUNING.choices(q_mid, sm120)}
 
-    # M = 25..32 keeps decode_tile_n=16 on SM121 (SM120 switches to 32 with
-    # wo_a_split_k=2, wo_a_warps=8, wo_b_warps=8 when can_split_k2 holds).
+    # M = 25..32 keeps decode_tile_n=16 on SM121 (high-SM SM120 switches to 32 with
+    # wo_a_split_k=2, wo_a_warps=8, wo_b_warps=8 when single-wave DSMEM split-K fits).
     # Low-CTA WO-A (groups * (rank // 16) <= 64) retains wo_a_warps=8; larger grids use 4.
     for tokens in (25, 28, 32):
         q_g1 = inv_q(1, 1024, 5120, tokens)
@@ -346,14 +355,38 @@ def test_sm121_a16_tc_gemv_defaults_and_sm120_preservation():
             wo_a_warps=4,
             wo_b_warps=4,
         )
-        for sm120 in (DEVICE, rtx_5080):
-            assert TUNING.default_config(q_g2, sm120) == WoProjectionConfig(
+        for sm120 in (DEVICE, rtx_5090, sm120_128):
+            expected_high = WoProjectionConfig(
                 backend="a16_tc_gemv",
                 decode_tile_n=32,
                 wo_a_split_k=2,
                 wo_a_warps=8,
                 wo_b_warps=8,
             )
+            got_high = TUNING.default_config(q_g2, sm120)
+            assert got_high == expected_high
+            TUNING.validate_config(q_g2, got_high, sm120)
+            assert got_high in {c for _, c in TUNING.choices(q_g2, sm120)}
+
+        # Shapes exceeding single-wave DSMEM cluster capacity on high-SM SM120 keep
+        # wo_a_split_k=1 so default dispatch does not fall back to non-DSMEM split-K.
+        q_g3 = inv_q(3, 1024, 5120, tokens)  # n_blocks=192 > 188
+        got_g3 = TUNING.default_config(q_g3, DEVICE)
+        assert got_g3 == WoProjectionConfig(
+            backend="a16_tc_gemv",
+            decode_tile_n=32,
+            wo_a_split_k=1,
+            wo_a_warps=8,
+            wo_b_warps=8,
+        )
+        TUNING.validate_config(q_g3, got_g3, DEVICE)
+        assert got_g3 in {c for _, c in TUNING.choices(q_g3, DEVICE)}
+
+        q_r1280 = inv_q(
+            2, 1280, 5120, tokens
+        )  # n_blocks=160: <=170 on 5090, >128 on 128-SM
+        assert TUNING.default_config(q_r1280, rtx_5090).wo_a_split_k == 2
+        assert TUNING.default_config(q_r1280, sm120_128).wo_a_split_k == 1
 
     # Full boundary sweep: SM121 default is valid and nested in off/default/audit choices.
     for groups, rank, hidden, width in (
@@ -378,22 +411,24 @@ def test_sm121_a16_tc_gemv_defaults_and_sm120_preservation():
             assert default in def_set
             assert def_set <= audit_set
 
-    # Low-SM SM120 green-context (48 SMs) retains unchanged inv_rope decode defaults.
-    sm120_low_sm = DeviceIdentity("nvidia", (12, 0), 48, "SM120 48-SM Green Context")
-    for tokens in (1, 8, 9, 16, 24, 25, 32):
-        q_low = inv_q(2, 1024, 5120, tokens)
-        warps = 8 if tokens <= 8 else 4
-        expected_low = WoProjectionConfig(
-            backend="a16_tc_gemv",
-            decode_tile_n=32 if tokens >= 25 else 16,
-            wo_a_split_k=1,
-            wo_a_warps=warps,
-            wo_b_warps=warps,
-        )
-        got_low = TUNING.default_config(q_low, sm120_low_sm)
-        assert got_low == expected_low
-        TUNING.validate_config(q_low, got_low, sm120_low_sm)
-        assert got_low in {c for _, c in TUNING.choices(q_low, sm120_low_sm)}
+    # Non-high-SM SM120 profiles (48-SM green context, 84-SM RTX 5080, 127-SM boundary)
+    # retain conservative inv_rope decode defaults so unmeasured mid-SM parts do not
+    # fall off single-wave DSMEM split-K onto global-memory reduction.
+    for sm120_non_high in (sm120_low_sm, rtx_5080, sm120_127):
+        for tokens in (1, 8, 9, 16, 24, 25, 32):
+            q_low = inv_q(2, 1024, 5120, tokens)
+            warps = 8 if tokens <= 8 else 4
+            expected_low = WoProjectionConfig(
+                backend="a16_tc_gemv",
+                decode_tile_n=32 if tokens >= 25 else 16,
+                wo_a_split_k=1,
+                wo_a_warps=warps,
+                wo_b_warps=warps,
+            )
+            got_low = TUNING.default_config(q_low, sm120_non_high)
+            assert got_low == expected_low
+            TUNING.validate_config(q_low, got_low, sm120_non_high)
+            assert got_low in {c for _, c in TUNING.choices(q_low, sm120_non_high)}
 
 
 def test_sm121_dense_prefill_tuning_defaults_reachability_and_non_sm121_invariance():
