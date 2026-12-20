@@ -515,20 +515,30 @@ def default_config(query, device):
         tc_splits = _tc_split_k_candidates(query, device)
         return GemvConfig(backend="tc", split_k=_preferred_split(tc_splits, 4, 2, 1))
     # On high-SM SM120 GPUs (>=128 SMs), wide BF16 projections whose weights
-    # exceed the 128 MiB L2 threshold become ALU-bound in SIMT across M=2..8
-    # (M=1 remains bandwidth-bound on SIMT), so default M=2..8 to cuBLAS while
-    # keeping TUNING.choices unchanged.
+    # exceed the 128 MiB L2 threshold remain bandwidth-bound in SIMT at M=1..2
+    # while losing SIMT efficiency at higher decode batch sizes:
+    # - For N >= 64640 at M=4..8, single-launch TC-GEMV (split_k=1) saturates
+    #   DRAM with flat single-tile latency across M=4..8 and outperforms both
+    #   SIMT and cuBLAS in cold-L2 measurements.
+    # - For M=8 across qualifying wide outputs (N >= 8192) when not routed to
+    #   TC-GEMV, cuBLAS outperforms SIMT across all measured vocab shapes.
+    # TUNING.choices remains unchanged.
     if (
         _device_compute_capability(device) == (12, 0)
         and sm_count is not None
         and sm_count >= 128
-        and 2 <= query.max_rows <= 8
         and query.out_features >= 8192
         and query.in_features >= 1024
         and weight_bytes > (128 << 20)
-        and _torch_eligible(query)
     ):
-        return GemvConfig(backend="torch")
+        if (
+            4 <= query.max_rows <= 8
+            and query.out_features >= 64640
+            and _tc_eligible(query)
+        ):
+            return GemvConfig(backend="tc", split_k=1)
+        if query.max_rows == 8 and _torch_eligible(query):
+            return GemvConfig(backend="torch")
     if (
         _torch_eligible(query)
         and query.max_rows > 8
