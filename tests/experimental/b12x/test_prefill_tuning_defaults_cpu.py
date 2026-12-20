@@ -312,7 +312,7 @@ def test_dense_gemm_streamk_auto_swiglu_direct_and_compact_predicates() -> None:
     # Compact efficiency predicates on dense, blockscaled, and wo_projection preserve
     # default membership and off <= default <= audit while pruning dominated configs.
     assert DENSE_TUNING.candidate_contract_version == 53
-    assert BS_TUNING.candidate_contract_version == 85
+    assert BS_TUNING.candidate_contract_version == 86
     dq = DenseGemmQuery(
         recipe="mxfp8",
         entry_point="gemm.mm",
@@ -750,9 +750,12 @@ def test_blockscaled_sm120_decode_tuning_and_sm121_invariance() -> None:
                 for c in choices
             )
 
-    # 2. Short-K wide SM120 decode (M <= 16, K <= 1536, N >= 3072): exclude TMA A16 so
-    #    tc_gemv wins autotune and fuses Q-RoPE; narrow N < 3072 retains TMA A16.
+    # 2. Short-K wide SM120 decode (M <= 16, 1024 <= K <= 1536, N >= 3072,
+    #    identity input): exclude TMA A16 so tc_gemv wins autotune and fuses
+    #    Q-RoPE; narrow N < 3072, K < 1024 (e.g. TP=4 shared.down K=576/640,
+    #    N=5120), and SwiGLU-input projections retain TMA A16.
     for m, k, n in (
+        (1, 1024, 4096),
         (1, 1536, 3072),
         (1, 1536, 4096),
         (8, 1280, 12288),
@@ -797,3 +800,58 @@ def test_blockscaled_sm120_decode_tuning_and_sm121_invariance() -> None:
     )
     choices_narrow = {c for _, c in BS_TUNING.choices(q_narrow, SM120)}
     assert any(c.mode == "a16" and c.a16_backend == "auto" for c in choices_narrow)
+
+    # Very-short-K non-Q-RoPE decode shape (TP=4 shared.down K=576/576 and
+    # K=576/640, N=5120) and boundary K=896 (< 1024) retain TMA A16
+    # DenseGemmKernel on SM120, with SM121 and SM103 invariant.
+    sm103 = DeviceIdentity("nvidia", (10, 3), 148, "Synthetic SM103")
+    for m in (1, 6, 8):
+        for in_k, padded_k in ((576, 576), (576, 640), (896, 896)):
+            q_shared_down = BlockscaledQuery(
+                recipe="mxfp8",
+                num_tokens=m,
+                out_features=5120,
+                in_features=in_k,
+                padded_in_features=padded_k,
+                activation_mode="auto",
+                expected_m=m,
+                workspace_form="provided",
+                autotune_effort="default",
+            )
+            for dev in (SM120, SM121):
+                choices_sd = {c for _, c in BS_TUNING.choices(q_shared_down, dev)}
+                assert BS_TUNING.default_config(q_shared_down, dev) in choices_sd
+                assert any(
+                    c.mode == "a16"
+                    and c.a16_backend == "auto"
+                    and c.tile_m == 16
+                    and c.tile_n == 32
+                    and c.tile_k == 256
+                    for c in choices_sd
+                )
+            if padded_k % 128 == 0:
+                choices_sm103 = {c for _, c in BS_TUNING.choices(q_shared_down, sm103)}
+                assert BS_TUNING.default_config(q_shared_down, sm103) in choices_sm103
+                assert all(c.mode == "quantized" for c in choices_sm103)
+
+    # SwiGLU-input down-projection (source_activation="swiglu_bf16") at
+    # K=1152/1280 N=5120 retains TMA A16 on SM120, with SM121 and SM103 invariant.
+    q_swiglu_down = BlockscaledQuery(
+        recipe="mxfp8",
+        num_tokens=8,
+        out_features=5120,
+        in_features=1152,
+        padded_in_features=1280,
+        source_activation="swiglu_bf16",
+        activation_mode="auto",
+        expected_m=8,
+        workspace_form="provided",
+        autotune_effort="default",
+    )
+    for dev in (SM120, SM121):
+        choices_sw = {c for _, c in BS_TUNING.choices(q_swiglu_down, dev)}
+        assert BS_TUNING.default_config(q_swiglu_down, dev) in choices_sw
+        assert any(c.mode == "a16" and c.a16_backend == "auto" for c in choices_sw)
+    choices_sw_sm103 = {c for _, c in BS_TUNING.choices(q_swiglu_down, sm103)}
+    assert BS_TUNING.default_config(q_swiglu_down, sm103) in choices_sw_sm103
+    assert all(c.mode == "quantized" for c in choices_sw_sm103)

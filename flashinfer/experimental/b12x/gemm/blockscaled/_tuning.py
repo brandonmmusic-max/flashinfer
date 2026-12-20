@@ -2125,20 +2125,24 @@ def _tuning_parameters(query, device):
             ):
                 return True
             if parameters["mode"] == "a16" and parameters["a16_backend"] == "auto":
-                # On SM120 decode (M <= 16), short-K wide MXFP8 projections (K <= 1536,
-                # N >= 3072, e.g. DSA index_q K=1280/1536 N=4096 and MLA q_b
-                # K=1280/1536 N=12288..32768) rely on a16_backend="tc_gemv" so
+                # On SM120 decode (M <= 16), Q-RoPE-eligible short-K wide MXFP8
+                # projections (1024 <= K <= 1536, N >= 3072, identity input,
+                # e.g. DSA index_q K=1280/1536 N=4096 and MLA q_b K=1024/1280/1536
+                # N=12288..32768) rely on a16_backend="tc_gemv" so
                 # prepare_tc_gemv_rope can fuse Q-RoPE into the epilogue. TMA A16
                 # (a16_backend="auto", DenseGemmKernel in mode="a16") is incompatible
                 # with both prepare_tc_gemv_rope and prepare_dense_rope, so
                 # letting it win standalone micro-races forces an extra Q-RoPE kernel
-                # launch per layer. Narrow non-Q-RoPE shapes (N < 3072) keep TMA A16.
+                # launch per layer. Non-Q-RoPE shapes (K < 1024 such as TP=4 shared
+                # down-projections K=576/640 N=5120, N < 3072, or SwiGLU inputs)
+                # retain TMA A16 so lower-CTA DenseGemmKernel remains selectable.
                 if (
                     device is not None
                     and device.compute_capability == (12, 0)
                     and query.num_tokens <= 16
-                    and query.padded_in_features <= 1536
+                    and 1024 <= query.padded_in_features <= 1536
                     and query.out_features >= 3072
+                    and query.source_activation == "identity"
                 ):
                     return False
                 return (
@@ -2528,7 +2532,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=_validate_config,
     default_config=_default_config,
-    candidate_contract_version=85,
+    candidate_contract_version=86,
     knobs=(
         Knob(
             name="mode", values=("a16", "quantized"), binding=ParameterBinding.COMPILE
