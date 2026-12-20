@@ -98,6 +98,15 @@ SWITCHED_CASES: tuple[BenchmarkCase, ...] = (
 
 CONTROL_CASES: tuple[BenchmarkCase, ...] = (
     BenchmarkCase(
+        "control_scale_bytes", 128, 4, 6144, 768, False, 1280, True, "dynamic", 64
+    ),
+    BenchmarkCase(
+        "control_scale_bytes", 128, 4, 6144, 768, False, 1536, True, "dynamic", 64
+    ),
+    BenchmarkCase(
+        "control_scale_bytes", 128, 4, 6144, 768, False, 2048, True, "dynamic", 64
+    ),
+    BenchmarkCase(
         "control_large_e", 384, 6, 5120, 768, False, 2560, True, "dynamic", 64
     ),
     BenchmarkCase(
@@ -731,11 +740,11 @@ def main() -> None:
         torch.cuda.empty_cache()
 
     ordered = [results_by_id[c.case_id] for c in cases]
-    print("\n### Markdown Summary Table\n")
+    print("\n### Markdown Summary Table (Speedup = Inline / Expanded)\n")
     print(
         "| Shape (`E, top_k, H, inter`) | Layout / Input | `M` (`r/E`, `tile_m`) "
         "| Mix Inline (`us`) | Mix Exp Total (`us`) | Mix Exp MoE-Only (`us`) "
-        "| Total / MoE-Only Speedup | Cold Total Speedup |"
+        "| Inline/Exp Total / MoE-Only | Cold Inline/Exp |"
     )
     print("| --- | --- | --- | ---: | ---: | ---: | --- | ---: |")
     for rec in ordered:

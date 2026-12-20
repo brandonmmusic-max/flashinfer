@@ -2011,6 +2011,18 @@ def _sm121_csf_default_config(
     return config
 
 
+_SM120_SMALL_EXPERT_EXPANDED_CSF_MAX_SCALE_BYTES = 48 * 1024 * 1024
+
+
+def _w4a8_mx_expanded_scale_bytes(query: MoeDecodeQuery) -> int:
+    """Return total expanded UE8M0 scale-plane bytes across all experts for W4A8-MX."""
+    w1_rows = moe_activation_w1_rows(query.activation, query.intermediate_size)
+    bytes_per_expert = w1_rows * ((query.hidden_size + 31) // 32) + (
+        query.hidden_size * ((query.intermediate_size + 31) // 32)
+    )
+    return query.num_experts * bytes_per_expert
+
+
 def _csf_default_config(query, config, device):
     """Choose conservative SM120/SM121 scale and tile defaults from routing density."""
     if (
@@ -2027,15 +2039,19 @@ def _csf_default_config(query, config, device):
         and query.num_tokens >= _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
     )
     # On SM120 Blackwell GPUs (48 to 128 MiB L2 cache; 128 MiB on RTX PRO 6000
-    # Blackwell), small expert tables (<= 128 experts) fit their expanded UE8M0
-    # scale planes in L2. In high-occupancy split-materialized prefill
-    # (dynamic_tile_m in {64, 128}, routed_rows > 32 * num_experts), per-call
-    # scale expansion is amortized across many rows per expert while avoiding
-    # repeated inline CSF bit-unpack overhead inside the MMA loop.
+    # Blackwell), small expert tables (<= 128 experts) whose expanded UE8M0
+    # scale planes fit within 48 MiB (e.g. 6 to 45 MiB for E=64/128 with
+    # H<=5120, I<=768, versus 54 MiB for E=128, H=6144, I=768 which spills
+    # out of the L2 working set) stay L2-resident across FC1/FC2 tiles. In
+    # high-occupancy split-materialized prefill (dynamic_tile_m in {64, 128},
+    # routed_rows > 32 * num_experts), avoiding repeated inline CSF bit-unpack
+    # inside the MMA loop outweighs the per-call scale expansion cost.
     sm120_small_expert_expanded = (
         device.compute_capability == (12, 0)
         and query.quant_mode == "w4a8_mx"
         and query.num_experts <= 128
+        and _w4a8_mx_expanded_scale_bytes(query)
+        <= _SM120_SMALL_EXPERT_EXPANDED_CSF_MAX_SCALE_BYTES
         and config.backend == "dynamic"
         and config.dynamic_tile_m in {64, 128}
         and query.routed_rows > 32 * query.num_experts
