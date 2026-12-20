@@ -45,6 +45,7 @@ from b12x._lib.intrinsics.memory import (
     ld_global_cg_v4_u32,
     ld_global_v4_u32,
     shared_ptr_to_u32,
+    st_global_u32,
     st_global_v2_u32,
     st_global_v4_u32,
     u32_as_f32,
@@ -94,6 +95,7 @@ from ._kernels import (
 SPLIT_LAGGED_MAX_TOKENS = 4096
 SPLIT_LAGGED_FUSED_MAX_TOKENS = 8
 MHC_SPLIT_LAGGED_SUPPORTS_FUSED_M18 = True
+MHC_CLUSTER_AR_SUPPORTS_MXFP8_DENSE = True
 SPLIT_LAGGED_HIDDEN_SIZES = (4096, 5120, 7168)
 CLUSTER_AR_MHC_MAX_TOKENS = 4096
 _CLUSTER_AR_MHC_MAX_ROW_BLOCKS = 128
@@ -112,12 +114,12 @@ def _cluster_ar_row_blocks(tokens: int) -> int:
 def cluster_allreduce_cluster_size(tokens: int) -> int:
     """Return the SM120 CTA-per-row cluster size for ``ClusterMhcAllReducePostYNorm``.
 
-    On SM120 PCIe links, a 4-CTA cluster minimizes tiny-batch latency (``M <= 4``),
+    On SM120 PCIe links, a 4-CTA cluster minimizes tiny-batch latency (``M <= 2``),
     while single-CTA-per-row (``cluster_size=1``) eliminates hardware DSM cluster
     barriers and keeps every warp full-width (32 lanes = 512B coalesced PCIe TLP
-    bursts) for ``M >= 5``.
+    bursts) for ``M >= 3``.
     """
-    return _MAX_CLUSTER_ALLREDUCE_SIZE if int(tokens) <= 4 else 1
+    return _MAX_CLUSTER_ALLREDUCE_SIZE if int(tokens) <= 2 else 1
 
 
 def _is_legal_cluster_allreduce_size(packs: int, cluster_size: int) -> bool:
@@ -560,6 +562,41 @@ def _ld_dsm_f32(smem_u32: Uint32, cta_rank: Int32, *, loc=None, ip=None) -> Floa
     )
 
 
+@cute.jit
+def _fill_scale_mma_mtail_127(
+    scale_mma_base: Int64,
+    tokens: Int32,
+    k_tiles: Int32,
+    linear_cta: Int32,
+    num_ctas: Int32,
+    tid: Int32,
+    threads: Int32,
+) -> None:
+    """Fill M-tail rows ``[tokens, ceil(tokens/128)*128)`` of ``a_scales_mma`` with UE8M0 127.
+
+    Active rows occupy ``local_row < (tokens & 127)`` inside the final 128-row
+    MMA scale tile; tail words occupy ``local_row >= (tokens & 127)`` across
+    all ``k_tiles`` 512-byte blocks, so stores are disjoint from active-row
+    writes and require no inter-CTA synchronization.
+    """
+    tail_start = tokens & Int32(127)
+    if tail_start != Int32(0):
+        last_tile_m = tokens >> Int32(7)
+        tile_base = scale_mma_base + Int64(last_tile_m) * Int64(k_tiles) * Int64(512)
+        total_words = k_tiles * Int32(128)
+        word_idx = linear_cta * threads + tid
+        stride = num_ctas * threads
+        while word_idx < total_words:
+            w = word_idx & Int32(127)
+            local_row = ((w & Int32(3)) << Int32(5)) | (w >> Int32(2))
+            if local_row >= tail_start:
+                st_global_u32(
+                    tile_base + Int64(word_idx) * Int64(4),
+                    Uint32(0x7F7F7F7F),
+                )
+            word_idx += stride
+
+
 class ClusterMhcPostYNorm:
     """SM120 cluster-parallel post-update + lagged contraction + RMSNorm [+ bit-exact MXFP8].
 
@@ -620,7 +657,8 @@ class ClusterMhcPostYNorm:
         self.use_pdl = bool(use_pdl)
         self.early_pdl = bool(early_pdl)
         self.groups_k = self.hidden // 32
-        self.mma_tile_m_stride = ((self.groups_k + 3) // 4) * 512
+        self.k_tiles = (self.groups_k + 3) // 4
+        self.mma_tile_m_stride = self.k_tiles * 512
 
     @cute.jit
     def __call__(
@@ -979,14 +1017,12 @@ class ClusterMhcPostYNorm:
             # Uniform across all 32 lanes in every warp (zero warp divergence!)
             max_abs = fmax_f32(max_abs, cute.arch.shuffle_sync_bfly(max_abs, offset=1))
             max_abs = fmax_f32(max_abs, cute.arch.shuffle_sync_bfly(max_abs, offset=2))
+            if const_expr(self.min_amax > 0.0):
+                max_abs = fmax_f32(max_abs, Float32(self.min_amax))
+            _, scale_byte = pow2_ceil_ue8m0(max_abs * Float32(1.0 / FLOAT8_E4M3_MAX))
+            if max_abs == Float32(0.0):
+                scale_byte = Uint32(127)
             if active:
-                if const_expr(self.min_amax > 0.0):
-                    max_abs = fmax_f32(max_abs, Float32(self.min_amax))
-                _, scale_byte = pow2_ceil_ue8m0(
-                    max_abs * Float32(1.0 / FLOAT8_E4M3_MAX)
-                )
-                if max_abs == Float32(0.0):
-                    scale_byte = Uint32(127)
                 inv_sc = ue8m0_to_output_scale(scale_byte)
                 word_base = Int64(row) * Int64(self.hidden // 4) + Int64(pack * 2)
                 w_lo = cvt_f32x4_to_e4m3x4(
@@ -1002,27 +1038,78 @@ class ClusterMhcPostYNorm:
                     vals_f[7] * inv_sc,
                 )
                 st_global_v2_u32(get_ptr_as_int64(a_values_u32, word_base), w_lo, w_hi)
-                if (lane & Int32(3)) == Int32(0):
-                    group = pack >> Int32(2)
-                    scale_u8 = scale_byte.to(Uint8)
-                    if const_expr(self.emit_scale_rows):
-                        a_scales[Int64(row) * Int64(self.groups_k) + Int64(group)] = (
-                            scale_u8
+            if const_expr(self.emit_scale_rows or self.emit_mxfp8_dense):
+                if const_expr(self.packs_per_cta % 16 == 0 and self.groups_k % 4 == 0):
+                    half_lane0 = (Int32(lane) >> Int32(4)) << Int32(4)
+                    sb0 = scale_byte & Uint32(0xFF)
+                    sb1 = cute.arch.shuffle_sync(sb0, half_lane0 + Int32(4))
+                    sb2 = cute.arch.shuffle_sync(sb0, half_lane0 + Int32(8))
+                    sb3 = cute.arch.shuffle_sync(sb0, half_lane0 + Int32(12))
+                    if active and (Int32(lane) & Int32(15)) == Int32(0):
+                        packed_sf = (
+                            sb0
+                            | (sb1 << Uint32(8))
+                            | (sb2 << Uint32(16))
+                            | (sb3 << Uint32(24))
                         )
-                    if const_expr(self.emit_mxfp8_dense):
-                        mma_r32 = row % Int32(32)
-                        mma_r4 = (row // Int32(32)) % Int32(4)
-                        mma_tm = row // Int32(128)
-                        mma_k4 = group % Int32(4)
-                        mma_tk = group // Int32(4)
-                        scale_mma_offset = (
-                            mma_r32 * Int32(16)
-                            + mma_r4 * Int32(4)
-                            + mma_tm * Int32(self.mma_tile_m_stride)
-                            + mma_k4
-                            + mma_tk * Int32(512)
-                        )
-                        a_scales_mma[Int64(scale_mma_offset)] = scale_u8
+                        group0 = Int32(pack) >> Int32(2)
+                        if const_expr(self.emit_scale_rows):
+                            st_global_u32(
+                                get_ptr_as_int64(
+                                    a_scales,
+                                    Int64(row) * Int64(self.groups_k) + Int64(group0),
+                                ),
+                                packed_sf,
+                            )
+                        if const_expr(self.emit_mxfp8_dense):
+                            mma_r32 = Int32(row) % Int32(32)
+                            mma_r4 = (Int32(row) // Int32(32)) % Int32(4)
+                            mma_tm = Int32(row) // Int32(128)
+                            mma_tk = group0 >> Int32(2)
+                            scale_mma_offset = (
+                                mma_r32 * Int32(16)
+                                + mma_r4 * Int32(4)
+                                + mma_tm * Int32(self.mma_tile_m_stride)
+                                + mma_tk * Int32(512)
+                            )
+                            st_global_u32(
+                                get_ptr_as_int64(a_scales_mma, Int64(scale_mma_offset)),
+                                packed_sf,
+                            )
+                else:
+                    if active and (Int32(lane) & Int32(3)) == Int32(0):
+                        group = Int32(pack) >> Int32(2)
+                        scale_u8 = scale_byte.to(Uint8)
+                        if const_expr(self.emit_scale_rows):
+                            a_scales[
+                                Int64(row) * Int64(self.groups_k) + Int64(group)
+                            ] = scale_u8
+                        if const_expr(self.emit_mxfp8_dense):
+                            mma_r32 = Int32(row) % Int32(32)
+                            mma_r4 = (Int32(row) // Int32(32)) % Int32(4)
+                            mma_tm = Int32(row) // Int32(128)
+                            mma_k4 = group % Int32(4)
+                            mma_tk = group // Int32(4)
+                            scale_mma_offset = (
+                                mma_r32 * Int32(16)
+                                + mma_r4 * Int32(4)
+                                + mma_tm * Int32(self.mma_tile_m_stride)
+                                + mma_k4
+                                + mma_tk * Int32(512)
+                            )
+                            a_scales_mma[Int64(scale_mma_offset)] = scale_u8
+
+        if const_expr(self.emit_mxfp8_dense):
+            gdim_x, gdim_y, _ = cute.arch.grid_dim()
+            _fill_scale_mma_mtail_127(
+                get_ptr_as_int64(a_scales_mma, Int64(0)),
+                Int32(gdim_y),
+                Int32(self.k_tiles),
+                Int32(row) * Int32(gdim_x) + Int32(c_rank),
+                Int32(gdim_x) * Int32(gdim_y),
+                Int32(tid),
+                Int32(self.threads),
+            )
 
         if const_expr(self.cluster_size > 1):
             # Hold shared memory until every CTA in the cluster has read cta_sq
@@ -2318,6 +2405,47 @@ def _cluster_post_y_norm_context_key(
     return (mhc_post_ynorm_cluster4_max_m(), mhc_post_ynorm_cluster2_max_m())
 
 
+def _validate_mxfp8_scale_buffers(
+    tokens: int,
+    hidden: int,
+    *,
+    emit_mxfp8: bool,
+    emit_mxfp8_dense: bool,
+    emit_scale_rows: bool,
+    a_values,
+    a_scales,
+    a_scales_mma,
+) -> None:
+    if emit_mxfp8 and a_values is None:
+        raise ValueError("emit_mxfp8=True requires a_values to be allocated")
+    if emit_mxfp8 and emit_scale_rows:
+        if a_scales is None:
+            raise ValueError("emit_scale_rows=True requires a_scales to be allocated")
+        required_scale_bytes = tokens * (hidden // 32)
+        actual_scale_bytes = int(a_scales.numel()) * int(a_scales.element_size())
+        if actual_scale_bytes < required_scale_bytes:
+            raise ValueError(
+                f"a_scales requires at least {required_scale_bytes} bytes "
+                f"for tokens={tokens}, hidden={hidden}, got {actual_scale_bytes}"
+            )
+        if a_scales.numel() > 0 and int(a_scales.data_ptr()) % 4 != 0:
+            raise ValueError("a_scales must be 4-byte aligned")
+    if emit_mxfp8_dense:
+        if a_scales_mma is None:
+            raise ValueError(
+                "emit_mxfp8_dense=True requires a_scales_mma to be allocated"
+            )
+        required_mma_bytes = ((tokens + 127) // 128) * ((hidden // 32 + 3) // 4) * 512
+        actual_mma_bytes = int(a_scales_mma.numel()) * int(a_scales_mma.element_size())
+        if actual_mma_bytes < required_mma_bytes:
+            raise ValueError(
+                f"a_scales_mma requires at least {required_mma_bytes} bytes "
+                f"for tokens={tokens}, hidden={hidden}, got {actual_mma_bytes}"
+            )
+        if a_scales_mma.numel() > 0 and int(a_scales_mma.data_ptr()) % 4 != 0:
+            raise ValueError("a_scales_mma must be 4-byte aligned")
+
+
 @program_cache(context_key=_cluster_post_y_norm_context_key)
 def _compile_cluster_post_y_norm(
     ordinal: int,
@@ -2399,7 +2527,7 @@ def _compile_cluster_post_y_norm(
                 Int32(1),
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
-                    "norm.mhc.cluster_post_y_norm", 8, key
+                    "norm.mhc.cluster_post_y_norm", 9, key
                 ),
             )
     fixed_raw = (
@@ -2437,14 +2565,16 @@ def _compile_cluster_post_y_norm(
         x_t = residual if pre_only else x
         pp_t = incoming if pre_only else prev_post
         pc_t = incoming if pre_only else prev_comb
-        if emit_mxfp8 and a_values is None:
-            raise ValueError("emit_mxfp8=True requires a_values to be allocated")
-        if emit_mxfp8 and emit_scale_rows_resolved and a_scales is None:
-            raise ValueError("emit_scale_rows=True requires a_scales to be allocated")
-        if emit_mxfp8_dense and a_scales_mma is None:
-            raise ValueError(
-                "emit_mxfp8_dense=True requires a_scales_mma to be allocated"
-            )
+        _validate_mxfp8_scale_buffers(
+            tokens,
+            hidden,
+            emit_mxfp8=emit_mxfp8,
+            emit_mxfp8_dense=emit_mxfp8_dense,
+            emit_scale_rows=emit_scale_rows_resolved,
+            a_values=a_values,
+            a_scales=a_scales,
+            a_scales_mma=a_scales_mma,
+        )
         av_t = a_values if (emit_mxfp8 and a_values is not None) else y
         as_t = a_scales if (emit_mxfp8 and a_scales is not None) else y
         am_t = a_scales_mma if (emit_mxfp8_dense and a_scales_mma is not None) else as_t
@@ -3369,6 +3499,9 @@ class ClusterMhcAllReducePostYNorm:
         norm_is_bf16: bool,
         cluster_size: int = 8,
         emit_mxfp8: bool = False,
+        emit_mxfp8_dense: bool = False,
+        min_amax: float = 0.0,
+        emit_scale_rows: bool | None = None,
         has_addend: bool = False,
         device_slot_selection: bool = True,
         slot_bias: int = 0,
@@ -3414,7 +3547,17 @@ class ClusterMhcAllReducePostYNorm:
             raise ValueError(
                 f"ClusterMhcAllReducePostYNorm requires threads <= 1024, got {self.threads}"
             )
-        self.emit_mxfp8 = bool(emit_mxfp8)
+        self.emit_mxfp8_dense = bool(emit_mxfp8_dense)
+        self.emit_mxfp8 = bool(emit_mxfp8) or self.emit_mxfp8_dense
+        self.emit_scale_rows = (
+            (not self.emit_mxfp8_dense)
+            if emit_scale_rows is None
+            else bool(emit_scale_rows)
+        )
+        self.min_amax = float(min_amax)
+        self.groups_k = self.hidden // 32
+        self.k_tiles = (self.groups_k + 3) // 4
+        self.mma_tile_m_stride = self.k_tiles * 512
         self.has_addend = bool(has_addend)
         self.device_slot_selection = bool(device_slot_selection)
         self.slot_bias = int(slot_bias) & 1 if self.device_slot_selection else 0
@@ -3438,6 +3581,7 @@ class ClusterMhcAllReducePostYNorm:
         y_ptr: cute.Pointer,
         a_values_u32_ptr: cute.Pointer,
         a_scales_ptr: cute.Pointer,
+        a_scales_mma_ptr: cute.Pointer,
         shard_packs: Int64,
         payload_ready_region_packs: Int64,
         tokens: Int32,
@@ -3460,6 +3604,9 @@ class ClusterMhcAllReducePostYNorm:
                 a_values_u32_ptr, cute.make_layout((Int64(1) << Int64(30),))
             ),
             cute.make_tensor(a_scales_ptr, cute.make_layout((Int64(1) << Int64(30),))),
+            cute.make_tensor(
+                a_scales_mma_ptr, cute.make_layout((Int64(1) << Int64(30),))
+            ),
             shard_packs,
             payload_ready_region_packs,
             tokens,
@@ -3498,6 +3645,7 @@ class ClusterMhcAllReducePostYNorm:
         y_ptr: cute.Pointer,
         a_values_u32: cute.Tensor,
         a_scales: cute.Tensor,
+        a_scales_mma: cute.Tensor,
         shard_packs: Int64,
         payload_ready_region_packs: Int64,
         tokens: Int32,
@@ -3568,6 +3716,7 @@ class ClusterMhcAllReducePostYNorm:
                     y_ptr,
                     a_values_u32,
                     a_scales,
+                    a_scales_mma,
                     shard_packs,
                     payload_ready_region_packs,
                 )
@@ -3596,8 +3745,20 @@ class ClusterMhcAllReducePostYNorm:
                 y_ptr,
                 a_values_u32,
                 a_scales,
+                a_scales_mma,
                 shard_packs,
                 payload_ready_region_packs,
+            )
+
+        if const_expr(self.emit_mxfp8_dense):
+            _fill_scale_mma_mtail_127(
+                get_ptr_as_int64(a_scales_mma, Int64(0)),
+                tokens,
+                Int32(self.k_tiles),
+                Int32(by) * Int32(gdim_x) + Int32(c_rank),
+                Int32(gdim_x) * Int32(gdim_y),
+                Int32(tid),
+                Int32(self.threads),
             )
 
         if const_expr(self.cluster_size > 1):
@@ -3607,8 +3768,9 @@ class ClusterMhcAllReducePostYNorm:
             cute.arch.cluster_wait()
 
         if const_expr(
-            self.release_dependents
-            and not (self.use_pdl and self.early_release_dependents)
+            self.use_pdl
+            and self.release_dependents
+            and not self.early_release_dependents
         ):
             cute.arch.sync_threads()
             cute.arch.griddepcontrol_launch_dependents()
@@ -3637,6 +3799,7 @@ class ClusterMhcAllReducePostYNorm:
         y_ptr: cute.Pointer,
         a_values_u32: cute.Tensor,
         a_scales: cute.Tensor,
+        a_scales_mma: cute.Tensor,
         shard_packs: Int64,
         payload_ready_region_packs: Int64,
     ):
@@ -4047,30 +4210,87 @@ class ClusterMhcAllReducePostYNorm:
         if const_expr(self.emit_mxfp8):
             max_abs = fmax_f32(max_abs, cute.arch.shuffle_sync_bfly(max_abs, offset=1))
             max_abs = fmax_f32(max_abs, cute.arch.shuffle_sync_bfly(max_abs, offset=2))
+            if const_expr(self.min_amax > 0.0):
+                max_abs = fmax_f32(max_abs, Float32(self.min_amax))
+            _, scale_byte = pow2_ceil_ue8m0(max_abs * Float32(1.0 / FLOAT8_E4M3_MAX))
+            if max_abs == Float32(0.0):
+                scale_byte = Uint32(127)
             if active:
-                _, scale_byte = pow2_ceil_ue8m0(
-                    max_abs * Float32(1.0 / FLOAT8_E4M3_MAX)
-                )
-                if max_abs == Float32(0.0):
-                    scale_byte = Uint32(127)
                 inv_sc = ue8m0_to_output_scale(scale_byte)
                 word_base = Int64(row) * Int64(self.hidden // 4) + Int64(pack * 2)
-                a_values_u32[word_base] = cvt_f32x4_to_e4m3x4(
+                w_lo = cvt_f32x4_to_e4m3x4(
                     vals_f[0] * inv_sc,
                     vals_f[1] * inv_sc,
                     vals_f[2] * inv_sc,
                     vals_f[3] * inv_sc,
                 )
-                a_values_u32[word_base + Int64(1)] = cvt_f32x4_to_e4m3x4(
+                w_hi = cvt_f32x4_to_e4m3x4(
                     vals_f[4] * inv_sc,
                     vals_f[5] * inv_sc,
                     vals_f[6] * inv_sc,
                     vals_f[7] * inv_sc,
                 )
-                if (lane & Int32(3)) == Int32(0):
-                    a_scales[
-                        Int64(row) * Int64(self.hidden // 32) + Int64(pack >> Int32(2))
-                    ] = scale_byte.to(Uint8)
+                st_global_v2_u32(get_ptr_as_int64(a_values_u32, word_base), w_lo, w_hi)
+            if const_expr(self.emit_scale_rows or self.emit_mxfp8_dense):
+                if const_expr(self.packs_per_cta % 16 == 0 and self.groups_k % 4 == 0):
+                    half_lane0 = (Int32(lane) >> Int32(4)) << Int32(4)
+                    sb0 = scale_byte & Uint32(0xFF)
+                    sb1 = cute.arch.shuffle_sync(sb0, half_lane0 + Int32(4))
+                    sb2 = cute.arch.shuffle_sync(sb0, half_lane0 + Int32(8))
+                    sb3 = cute.arch.shuffle_sync(sb0, half_lane0 + Int32(12))
+                    if active and (Int32(lane) & Int32(15)) == Int32(0):
+                        packed_sf = (
+                            sb0
+                            | (sb1 << Uint32(8))
+                            | (sb2 << Uint32(16))
+                            | (sb3 << Uint32(24))
+                        )
+                        group0 = Int32(pack) >> Int32(2)
+                        if const_expr(self.emit_scale_rows):
+                            st_global_u32(
+                                get_ptr_as_int64(
+                                    a_scales,
+                                    Int64(row) * Int64(self.groups_k) + Int64(group0),
+                                ),
+                                packed_sf,
+                            )
+                        if const_expr(self.emit_mxfp8_dense):
+                            mma_r32 = row % Int32(32)
+                            mma_r4 = (row // Int32(32)) % Int32(4)
+                            mma_tm = row // Int32(128)
+                            mma_tk = group0 >> Int32(2)
+                            scale_mma_offset = (
+                                mma_r32 * Int32(16)
+                                + mma_r4 * Int32(4)
+                                + mma_tm * Int32(self.mma_tile_m_stride)
+                                + mma_tk * Int32(512)
+                            )
+                            st_global_u32(
+                                get_ptr_as_int64(a_scales_mma, Int64(scale_mma_offset)),
+                                packed_sf,
+                            )
+                else:
+                    if active and (Int32(lane) & Int32(3)) == Int32(0):
+                        group = Int32(pack) >> Int32(2)
+                        scale_u8 = scale_byte.to(Uint8)
+                        if const_expr(self.emit_scale_rows):
+                            a_scales[
+                                Int64(row) * Int64(self.groups_k) + Int64(group)
+                            ] = scale_u8
+                        if const_expr(self.emit_mxfp8_dense):
+                            mma_r32 = row % Int32(32)
+                            mma_r4 = (row // Int32(32)) % Int32(4)
+                            mma_tm = row // Int32(128)
+                            mma_k4 = group % Int32(4)
+                            mma_tk = group // Int32(4)
+                            scale_mma_offset = (
+                                mma_r32 * Int32(16)
+                                + mma_r4 * Int32(4)
+                                + mma_tm * Int32(self.mma_tile_m_stride)
+                                + mma_k4
+                                + mma_tk * Int32(512)
+                            )
+                            a_scales_mma[Int64(scale_mma_offset)] = scale_u8
 
 
 @program_cache
@@ -4084,6 +4304,9 @@ def compile_cluster_allreduce_post_y_norm(
     *,
     cluster_size: int | None = None,
     emit_mxfp8: bool = False,
+    emit_mxfp8_dense: bool = False,
+    min_amax: float = 0.0,
+    emit_scale_rows: bool | None = None,
     has_addend: bool = False,
     device_slot_selection: bool = True,
     slot_bias: int = 0,
@@ -4097,7 +4320,12 @@ def compile_cluster_allreduce_post_y_norm(
     rank = int(rank)
     norm_eps = float(norm_eps)
     norm_is_bf16 = norm_dtype == torch.bfloat16
-    emit_mxfp8 = bool(emit_mxfp8)
+    emit_mxfp8_dense = bool(emit_mxfp8_dense)
+    emit_mxfp8 = bool(emit_mxfp8) or emit_mxfp8_dense
+    emit_scale_rows_resolved = (
+        (not emit_mxfp8_dense) if emit_scale_rows is None else bool(emit_scale_rows)
+    )
+    min_amax = float(min_amax)
     has_addend = bool(has_addend)
     device_slot_selection = bool(device_slot_selection)
     slot_bias = int(slot_bias) & 1 if device_slot_selection else 0
@@ -4120,13 +4348,12 @@ def compile_cluster_allreduce_post_y_norm(
                 f"(packs={packs}); expected one of {CLUSTER_AR_MHC_CLUSTER_SIZES}"
             )
     specs: list[tuple[int, str]] = []
-    # Compile exactly the reachable (cluster_size, transport) pairs across
-    # all token regimes: M=1 (oneshot), M=2..4 (rsag/oneshot), and M=5..4096 (cs=1,
+    # Compile the reachable (cluster_size, transport) pairs across all token
+    # regimes: M=1 (oneshot), M=2 (cs=4 rsag/oneshot), and M=3..4096 (cs=1,
     # looping up to 32 rows per CTA across 128 row blocks when M > 128).
     # Runtime dispatch clamps requested_cs <= cluster_allreduce_cluster_size(tokens) <= 4,
-    # so any cluster_size > _MAX_CLUSTER_ALLREDUCE_SIZE (e.g. legacy cluster_size=8)
-    # never compiles unreachable cs=8 cubins.
-    for sample_tokens in (1, 2, 5):
+    # so any cluster_size > _MAX_CLUSTER_ALLREDUCE_SIZE never compiles unreachable cubins.
+    for sample_tokens in (1, 2, 3):
         req_cs = (
             int(cluster_size)
             if cluster_size is not None
@@ -4155,6 +4382,7 @@ def compile_cluster_allreduce_post_y_norm(
         make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(Uint32, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
     )
     compiled_by_spec: dict[tuple[int, str], object] = {}
     max_resident_rows_by_spec: dict[tuple[int, str], int | None] = {}
@@ -4168,6 +4396,9 @@ def compile_cluster_allreduce_post_y_norm(
                 norm_is_bf16,
                 cluster_size=cs,
                 emit_mxfp8=emit_mxfp8,
+                emit_mxfp8_dense=emit_mxfp8_dense,
+                min_amax=min_amax,
+                emit_scale_rows=emit_scale_rows_resolved,
                 has_addend=has_addend,
                 device_slot_selection=device_slot_selection,
                 slot_bias=slot_bias,
@@ -4184,6 +4415,9 @@ def compile_cluster_allreduce_post_y_norm(
                 "bf16" if norm_is_bf16 else "fp32",
                 cs,
                 emit_mxfp8,
+                emit_mxfp8_dense,
+                min_amax,
+                emit_scale_rows_resolved,
                 has_addend,
                 device_slot_selection,
                 slot_bias,
@@ -4200,7 +4434,7 @@ def compile_cluster_allreduce_post_y_norm(
                 Int32(1),
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
-                    "norm.mhc.cluster_allreduce_post_y_norm", 9, key
+                    "norm.mhc.cluster_allreduce_post_y_norm", 10, key
                 ),
             )
             compiled_by_spec[(cs, resolved_t)] = compiled
@@ -4237,6 +4471,7 @@ def compile_cluster_allreduce_post_y_norm(
         input_addend=None,
         a_values=None,
         a_scales=None,
+        a_scales_mma=None,
         stream=None,
         available_sms: int | None = None,
     ):
@@ -4283,6 +4518,16 @@ def compile_cluster_allreduce_post_y_norm(
         cs = _safe_cluster_allreduce_size(
             tokens, requested_cs, eff_sm_count, hidden=hidden
         )
+        _validate_mxfp8_scale_buffers(
+            tokens,
+            hidden,
+            emit_mxfp8=emit_mxfp8,
+            emit_mxfp8_dense=emit_mxfp8_dense,
+            emit_scale_rows=emit_scale_rows_resolved,
+            a_values=a_values,
+            a_scales=a_scales,
+            a_scales_mma=a_scales_mma,
+        )
         row_blocks = _cluster_ar_row_blocks(tokens)
         record_min_compute_sms(row_blocks * int(cs))
         resolved_t = (
@@ -4303,6 +4548,7 @@ def compile_cluster_allreduce_post_y_norm(
         add_t = input_addend if has_addend else x
         av_t = a_values if (emit_mxfp8 and a_values is not None) else y
         as_t = a_scales if (emit_mxfp8 and a_scales is not None) else y
+        am_t = a_scales_mma if (emit_mxfp8_dense and a_scales_mma is not None) else as_t
         sig_addr = (
             int(signal_table_address)
             if device_slot_selection
@@ -4371,6 +4617,9 @@ def compile_cluster_allreduce_post_y_norm(
                 make_ptr(
                     Uint8, as_t.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
                 ),
+                make_ptr(
+                    Uint8, am_t.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+                ),
                 Int64(int(shard_packs)),
                 Int64(int(payload_ready_region_packs)),
                 Int32(tokens),
@@ -4388,6 +4637,7 @@ __all__ = [
     "CLUSTER_AR_MHC_ONESHOT_MAX_TOKENS",
     "CLUSTER_AR_MHC_WORLD_SIZES",
     "ClusterMhcAllReducePostYNorm",
+    "MHC_CLUSTER_AR_SUPPORTS_MXFP8_DENSE",
     "MHC_SPLIT_LAGGED_SUPPORTS_FUSED_M18",
     "ReadOnlyFnFusedM18",
     "ReadOnlyFnPartial",

@@ -1881,6 +1881,7 @@ def test_readonly_fn_done_flag_parity_and_cuda_graph_gpu(
             assert torch.equal(comb_chk, exp_comb)
         conc_graph.reset()
 
+
 def test_cluster_post_y_norm_pdl_launch_dependents_guard_cpu() -> None:
     """ClusterMhcPostYNorm must never emit griddepcontrol_launch_dependents when use_pdl=False."""
     import ast
@@ -1955,6 +1956,112 @@ def test_cluster_post_y_norm_pdl_launch_dependents_guard_cpu() -> None:
                         f"early_pdl={early_pdl}, emit_mxfp8_dense={emit_mxfp8_dense}, got {fired}"
                     )
 
-    # Compile spec version must be bumped to invalidate pre-fix cached cubins.
+    # Compile spec version must be >= 8 to invalidate pre-fix cached cubins.
+    import re
+
     compile_src = inspect.getsource(sl._compile_cluster_post_y_norm)
-    assert '"norm.mhc.cluster_post_y_norm", 8,' in compile_src
+    match = re.search(r'"norm\.mhc\.cluster_post_y_norm",\s*(\d+),', compile_src)
+    assert match is not None and int(match.group(1)) >= 8
+
+
+@pytest.mark.parametrize("hidden", [4096, 5120])
+@pytest.mark.parametrize("tokens", [1, 2, 3, 5, 130])
+def test_cluster_post_y_norm_dense_mxfp8_and_mtail_127_gpu(
+    hidden: int, tokens: int
+) -> None:
+    """Verify ClusterMhcPostYNorm emit_mxfp8_dense=True produces 0-ULP a_values and
+    a_scales_mma parity against quantize_mxfp8_rows_cute and overwrites poisoned 0xAA
+    M-tail bytes [tokens, ceil(tokens/128)*128) with UE8M0 127."""
+    _sm120_required()
+    device = torch.device("cuda", torch.cuda.current_device())
+    ordinal = int(device.index or 0)
+    min_amax = 1e-4
+    emit_scale_rows = tokens in (3, 130)
+
+    torch.manual_seed(5100 + hidden + tokens * 13)
+    x = (
+        torch.randn(tokens, hidden, dtype=torch.bfloat16, device=device) * 0.5
+    ).contiguous()
+    residual = (
+        torch.randn(tokens, 4, hidden, dtype=torch.bfloat16, device=device) * 0.5
+    ).contiguous()
+    prev_post = torch.rand(tokens, 4, dtype=torch.float32, device=device).contiguous()
+    prev_comb = torch.softmax(
+        torch.randn(tokens, 4, 4, dtype=torch.float32, device=device), dim=-1
+    ).contiguous()
+    incoming = torch.softmax(
+        torch.randn(tokens, 4, dtype=torch.float32, device=device), dim=-1
+    ).contiguous()
+    norm_weight = (
+        torch.randn(hidden, dtype=torch.bfloat16, device=device) * 0.2 + 1.0
+    ).contiguous()
+    norm_weight[:32] = 0.0
+
+    runner = compile_cluster_post_y_norm(
+        ordinal,
+        hidden,
+        False,
+        1e-20,
+        torch.bfloat16,
+        cluster_size=split_lagged_cluster_size(tokens),
+        emit_mxfp8_dense=True,
+        min_amax=min_amax,
+        emit_scale_rows=emit_scale_rows,
+    )
+    load_programs(runner)
+
+    m_tiles = (tokens + 127) // 128
+    k_tiles = (hidden // 32 + 3) // 4
+    mma_bytes = m_tiles * k_tiles * 512
+
+    out = torch.empty_like(residual)
+    y = torch.empty_like(x)
+    a_values = torch.empty((tokens, hidden), dtype=torch.uint8, device=device)
+    a_scales = (
+        torch.empty((tokens, hidden // 32), dtype=torch.uint8, device=device)
+        if emit_scale_rows
+        else None
+    )
+    a_scales_mma = torch.full((mma_bytes,), 0xAA, dtype=torch.uint8, device=device)
+
+    runner(
+        x,
+        residual,
+        prev_post,
+        prev_comb,
+        incoming,
+        norm_weight,
+        out,
+        y,
+        a_values=a_values,
+        a_scales=a_scales,
+        a_scales_mma=a_scales_mma,
+    )
+
+    av_ref = torch.empty_like(a_values)
+    as_ref = torch.empty((tokens, hidden // 32), dtype=torch.uint8, device=device)
+    am_ref = torch.full((mma_bytes,), 0xAA, dtype=torch.uint8, device=device)
+    quantize_mxfp8_rows_cute(
+        y,
+        av_ref,
+        as_ref,
+        am_ref,
+        expected_m=tokens,
+        min_amax=min_amax,
+    )
+    torch.cuda.synchronize()
+
+    assert torch.equal(a_values, av_ref)
+    assert torch.equal(a_scales_mma, am_ref)
+    if emit_scale_rows:
+        assert a_scales is not None
+        assert torch.equal(a_scales, as_ref)
+
+    am_unswizzled = (
+        a_scales_mma.view(m_tiles, k_tiles, 32, 4, 4)
+        .permute(0, 3, 2, 1, 4)
+        .reshape(m_tiles * 128, k_tiles * 4)
+    )
+    assert tokens % 128 != 0
+    assert bool((am_unswizzled[tokens:] == 127).all().item())
+    assert bool((am_unswizzled[:tokens, 0] != 127).all().item())

@@ -741,10 +741,10 @@ def test_cluster_allreduce_post_y_norm_bit_exact_simulation(
 def test_cluster_allreduce_sizing_and_transport_policy():
     """Verify AllReduce cluster sizing (4/1) and RSAG cutoff (M>=2) leave non-AR sizing at 8/4/1."""
     assert CLUSTER_AR_MHC_ONESHOT_MAX_TOKENS == 1
-    for m in (1, 2, 3, 4):
+    for m in (1, 2):
         assert cluster_allreduce_cluster_size(m) == 4
         assert split_lagged_cluster_size(m) == 8
-    for m in (5, 8, 16):
+    for m in (3, 4, 5, 8, 16):
         assert cluster_allreduce_cluster_size(m) == 1
         assert split_lagged_cluster_size(m) == 8
     for m in (17, 32, 41):
@@ -874,18 +874,20 @@ def test_supports_cluster_allreduce_post_y_norm_lamport_coresidency(monkeypatch)
 
 def test_safe_cluster_allreduce_size_clamp():
     """Verify rank-uniform cluster-size capping is SM-independent and validates co-residency."""
-    # M >= 5 deterministically caps to cs=1 regardless of local SM count (188, 176, 170, 120, or None).
+    # M >= 3 deterministically caps to cs=1 regardless of local SM count (188, 176, 170, 120, or None).
     for sms in (256, 188, 176, 170, 120, None):
         assert _safe_cluster_allreduce_size(48, 4, sms) == 1
         assert _safe_cluster_allreduce_size(32, 4, sms) == 1
         assert _safe_cluster_allreduce_size(16, 8, sms) == 1
         assert _safe_cluster_allreduce_size(32, 8, sms) == 1
-    # M <= 4 deterministically caps cs=8 -> cs=4 and preserves legal cs <= 4 across all SM counts >= 16.
+        assert _safe_cluster_allreduce_size(4, 8, sms) == 1
+        assert _safe_cluster_allreduce_size(3, 4, sms) == 1
+    # M <= 2 deterministically caps cs=8 -> cs=4 and preserves legal cs <= 4 across all SM counts >= 8.
     for sms in (188, 120, 48, None):
-        assert _safe_cluster_allreduce_size(4, 8, sms) == 4
-        assert _safe_cluster_allreduce_size(4, 4, sms) == 4
-        assert _safe_cluster_allreduce_size(4, 2, sms) == 2
-        assert _safe_cluster_allreduce_size(5, 2, sms) == 1
+        assert _safe_cluster_allreduce_size(2, 8, sms) == 4
+        assert _safe_cluster_allreduce_size(2, 4, sms) == 4
+        assert _safe_cluster_allreduce_size(2, 2, sms) == 2
+        assert _safe_cluster_allreduce_size(3, 2, sms) == 1
         assert _safe_cluster_allreduce_size(1, 8, sms) == 4
         assert _safe_cluster_allreduce_size(1, 1, sms) == 1
 
@@ -896,7 +898,7 @@ def test_safe_cluster_allreduce_size_clamp():
     with pytest.raises(ValueError, match="<= available SM count"):
         _safe_cluster_allreduce_size(192, 4, 120)
     with pytest.raises(ValueError, match="<= available SM count"):
-        _safe_cluster_allreduce_size(4, 4, 12)
+        _safe_cluster_allreduce_size(2, 4, 6)
     with pytest.raises(ValueError, match="cluster_size must be >= 1"):
         _safe_cluster_allreduce_size(4, 0, 188)
     for bad_cs in (3, 5, 10, 16):
@@ -987,13 +989,200 @@ def test_compile_cluster_allreduce_post_y_norm_clamps_oversubscribed_caller(
             "stub:1:rsag",
         }
 
-        # Same cached runner keeps cs=4 for M<=4 and deterministically caps M>=5 to cs=1
+        # Same cached runner keeps cs=4 for M<=2 and deterministically caps M>=3 to cs=1
         # identically across all ranks regardless of local SM count.
+        runner(16, 32, *_make_cpu_call_args(2), shard_packs=2 * 640)
         runner(16, 32, *_make_cpu_call_args(4), shard_packs=4 * 640)
         runner(16, 32, *_make_cpu_call_args(32), shard_packs=32 * 640)
         runner(16, 32, *_make_cpu_call_args(48), shard_packs=48 * 640)
-        assert dispatched == [(4, "rsag", 4), (1, "rsag", 32), (1, "rsag", 48)]
+        assert dispatched == [
+            (4, "rsag", 2),
+            (1, "rsag", 4),
+            (1, "rsag", 32),
+            (1, "rsag", 48),
+        ]
         assert (48, 4, 188) in clamp_calls
+
+        # Verify MHC_CLUSTER_AR_SUPPORTS_MXFP8_DENSE export and fail-closed buffer validation.
+        from b12x.norm import mhc as mhc_pkg
+
+        assert _split_lagged_mod.MHC_CLUSTER_AR_SUPPORTS_MXFP8_DENSE is True
+        assert mhc_pkg.MHC_CLUSTER_AR_SUPPORTS_MXFP8_DENSE is True
+        seen_dense: list[tuple[str, bool, float, bool]] = []
+
+        def fake_compile_dense(kernel, *_args, **_kwargs):
+            seen_dense.append(
+                (
+                    kernel.transport,
+                    kernel.emit_mxfp8_dense,
+                    kernel.min_amax,
+                    kernel.emit_scale_rows,
+                )
+            )
+            return _StubCompiled(kernel.cluster_size, kernel.transport)
+
+        monkeypatch.setattr(_split_lagged_mod, "b12x_compile", fake_compile_dense)
+        compile_cluster_allreduce_post_y_norm.cache_clear()
+        runner_dense = compile_cluster_allreduce_post_y_norm(
+            0,
+            5120,
+            4,
+            0,
+            1e-20,
+            torch.bfloat16,
+            emit_mxfp8_dense=True,
+            min_amax=1e-4,
+            transport="auto",
+        )
+        assert seen_dense == [
+            ("oneshot", True, 1e-4, False),
+            ("rsag", True, 1e-4, False),
+            ("rsag", True, 1e-4, False),
+        ]
+        with pytest.raises(ValueError, match="a_values"):
+            runner_dense(
+                16,
+                32,
+                *_make_cpu_call_args(2),
+                shard_packs=2 * 640,
+            )
+        with pytest.raises(ValueError, match="a_scales_mma"):
+            runner_dense(
+                16,
+                32,
+                *_make_cpu_call_args(2),
+                shard_packs=2 * 640,
+                a_values=torch.empty((2, 5120), dtype=torch.uint8),
+            )
+        # Undersized or misaligned a_scales_mma must fail closed.
+        req_mma_bytes = ((2 + 127) // 128) * ((5120 // 32 + 3) // 4) * 512
+        with pytest.raises(ValueError, match="a_scales_mma requires at least"):
+            runner_dense(
+                16,
+                32,
+                *_make_cpu_call_args(2),
+                shard_packs=2 * 640,
+                a_values=torch.empty((2, 5120), dtype=torch.uint8),
+                a_scales_mma=torch.empty((req_mma_bytes - 1,), dtype=torch.uint8),
+            )
+        raw_mma = torch.empty((req_mma_bytes + 4,), dtype=torch.uint8)
+        misaligned_off = 1 if int(raw_mma.data_ptr()) % 4 == 0 else 0
+        misaligned_mma = raw_mma[misaligned_off : misaligned_off + req_mma_bytes]
+        assert int(misaligned_mma.data_ptr()) % 4 != 0
+        with pytest.raises(ValueError, match="a_scales_mma must be 4-byte aligned"):
+            runner_dense(
+                16,
+                32,
+                *_make_cpu_call_args(2),
+                shard_packs=2 * 640,
+                a_values=torch.empty((2, 5120), dtype=torch.uint8),
+                a_scales_mma=misaligned_mma,
+            )
+        # Valid exact-size 4-byte-aligned a_scales_mma succeeds.
+        runner_dense(
+            16,
+            32,
+            *_make_cpu_call_args(2),
+            shard_packs=2 * 640,
+            a_values=torch.empty((2, 5120), dtype=torch.uint8),
+            a_scales_mma=torch.empty((req_mma_bytes,), dtype=torch.uint8),
+        )
+
+        # emit_mxfp8_dense=True with emit_scale_rows=True must fail closed when
+        # a_scales is None, undersized, or misaligned.
+        compile_cluster_allreduce_post_y_norm.cache_clear()
+        runner_dense_rows = compile_cluster_allreduce_post_y_norm(
+            0,
+            5120,
+            4,
+            0,
+            1e-20,
+            torch.bfloat16,
+            emit_mxfp8_dense=True,
+            emit_scale_rows=True,
+            min_amax=1e-4,
+            transport="auto",
+        )
+        with pytest.raises(ValueError, match="a_scales"):
+            runner_dense_rows(
+                16,
+                32,
+                *_make_cpu_call_args(2),
+                shard_packs=2 * 640,
+                a_values=torch.empty((2, 5120), dtype=torch.uint8),
+                a_scales_mma=torch.empty((req_mma_bytes,), dtype=torch.uint8),
+            )
+        req_scale_bytes = 2 * (5120 // 32)
+        with pytest.raises(ValueError, match="a_scales requires at least"):
+            runner_dense_rows(
+                16,
+                32,
+                *_make_cpu_call_args(2),
+                shard_packs=2 * 640,
+                a_values=torch.empty((2, 5120), dtype=torch.uint8),
+                a_scales=torch.empty((req_scale_bytes - 1,), dtype=torch.uint8),
+                a_scales_mma=torch.empty((req_mma_bytes,), dtype=torch.uint8),
+            )
+        raw_scales = torch.empty((req_scale_bytes + 4,), dtype=torch.uint8)
+        scale_off = 1 if int(raw_scales.data_ptr()) % 4 == 0 else 0
+        misaligned_scales = raw_scales[scale_off : scale_off + req_scale_bytes]
+        assert int(misaligned_scales.data_ptr()) % 4 != 0
+        with pytest.raises(ValueError, match="a_scales must be 4-byte aligned"):
+            runner_dense_rows(
+                16,
+                32,
+                *_make_cpu_call_args(2),
+                shard_packs=2 * 640,
+                a_values=torch.empty((2, 5120), dtype=torch.uint8),
+                a_scales=misaligned_scales,
+                a_scales_mma=torch.empty((req_mma_bytes,), dtype=torch.uint8),
+            )
+
+        # Also validate identical fail-closed checks on compile_cluster_post_y_norm.
+        compile_cluster_post_y_norm.cache_clear()
+        try:
+            monkeypatch.setattr(
+                _split_lagged_mod,
+                "b12x_compile",
+                lambda kernel, *_a, **_kw: _StubCompiled(kernel.cluster_size, "posty"),
+            )
+            posty_dense = compile_cluster_post_y_norm(
+                0,
+                5120,
+                False,
+                1e-20,
+                torch.bfloat16,
+                cluster_size=1,
+                emit_mxfp8_dense=True,
+                emit_scale_rows=True,
+                min_amax=1e-4,
+                use_pdl=False,
+                early_pdl=False,
+            )
+            with pytest.raises(ValueError, match="a_scales_mma requires at least"):
+                posty_dense(
+                    *_make_cpu_call_args(2),
+                    a_values=torch.empty((2, 5120), dtype=torch.uint8),
+                    a_scales=torch.empty((req_scale_bytes,), dtype=torch.uint8),
+                    a_scales_mma=torch.empty((req_mma_bytes - 1,), dtype=torch.uint8),
+                )
+            with pytest.raises(ValueError, match="a_scales_mma must be 4-byte aligned"):
+                posty_dense(
+                    *_make_cpu_call_args(2),
+                    a_values=torch.empty((2, 5120), dtype=torch.uint8),
+                    a_scales=torch.empty((req_scale_bytes,), dtype=torch.uint8),
+                    a_scales_mma=misaligned_mma,
+                )
+            with pytest.raises(ValueError, match="a_scales must be 4-byte aligned"):
+                posty_dense(
+                    *_make_cpu_call_args(2),
+                    a_values=torch.empty((2, 5120), dtype=torch.uint8),
+                    a_scales=misaligned_scales,
+                    a_scales_mma=torch.empty((req_mma_bytes,), dtype=torch.uint8),
+                )
+        finally:
+            compile_cluster_post_y_norm.cache_clear()
+        monkeypatch.setattr(_split_lagged_mod, "b12x_compile", fake_compile)
 
         # Also verify cluster_size=8 with transport="auto" on a 120-SM green context:
         # M=1 caps 8 -> 4, M=16 and M=32 cap 8 -> 1 (identical to a 188-SM peer).
@@ -1035,9 +1224,9 @@ def test_compile_cluster_allreduce_post_y_norm_clamps_oversubscribed_caller(
         )
         assert compiled_specs == [(2, "oneshot"), (2, "rsag"), (1, "rsag")]
         runner_c2(16, 32, *_make_cpu_call_args(1), shard_packs=640)
-        runner_c2(16, 32, *_make_cpu_call_args(4), shard_packs=4 * 640)
-        runner_c2(16, 32, *_make_cpu_call_args(5), shard_packs=5 * 640)
-        assert dispatched == [(2, "oneshot", 1), (2, "rsag", 4), (1, "rsag", 5)]
+        runner_c2(16, 32, *_make_cpu_call_args(2), shard_packs=2 * 640)
+        runner_c2(16, 32, *_make_cpu_call_args(3), shard_packs=3 * 640)
+        assert dispatched == [(2, "oneshot", 1), (2, "rsag", 2), (1, "rsag", 3)]
 
         # Illegal non-portable cluster_size=16 fails closed at compile time.
         with pytest.raises(ValueError, match="is not legal"):
@@ -1123,12 +1312,13 @@ def test_compile_cluster_allreduce_post_y_norm_no_unreachable_cs8(monkeypatch):
             0, 5120, 4, 0, 1e-20, torch.bfloat16, cluster_size=8, transport="auto"
         )
         with track_capture_min_compute_sms() as min_sms:
-            for m in (1, 2, 4, 5, 48, 128, 192, 256):
+            for m in (1, 2, 3, 4, 5, 48, 128, 192, 256):
                 runner(16, 32, *_make_cpu_call_args(m), shard_packs=m * 640)
         assert dispatched == [
             (4, "oneshot", 1),
             (4, "rsag", 2),
-            (4, "rsag", 4),
+            (1, "rsag", 3),
+            (1, "rsag", 4),
             (1, "rsag", 5),
             (1, "rsag", 48),
             (1, "rsag", 128),
@@ -2143,61 +2333,66 @@ def test_cluster_allreduce_post_y_norm_zero_register_spills():
             (1, "rsag"),
             (1, "oneshot"),
         ):
-            threads = (((hidden // 8) // cs) + 31) // 32 * 32
-            runner = compile_cluster_allreduce_post_y_norm(
-                ordinal,
-                hidden,
-                4,
-                0,
-                1e-20,
-                torch.bfloat16,
-                cluster_size=cs,
-                emit_mxfp8=True,
-                has_addend=True,
-                device_slot_selection=True,
-                slot_bias=0,
-                release_dependents=True,
-                transport=transport,
-            )
-            load_programs(runner)
-            inspected = 0
-            for pk in program_keys(runner):
-                for obj_path in glob.glob(
-                    os.path.join(cache_dir, "**", f"*{pk.key}*.o"), recursive=True
-                ):
-                    data = open(obj_path, "rb").read()
-                    pos = data.find(b"\x50\xed\x55\xba")
-                    if pos < 0:
-                        continue
-                    err, mod = cu.cuModuleLoadData(data[pos:])
-                    assert err == cu.CUresult.CUDA_SUCCESS
-                    try:
-                        for nm in sorted(
-                            set(re.findall(rb"[A-Za-z_][A-Za-z0-9_$]{6,200}", data))
-                        ):
-                            e2, fn = cu.cuModuleGetFunction(mod, nm)
-                            if e2 == cu.CUresult.CUDA_SUCCESS:
-                                _, lmem = cu.cuFuncGetAttribute(
-                                    cu.CUfunction_attribute.CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES,
-                                    fn,
-                                )
-                                _, maxt = cu.cuFuncGetAttribute(
-                                    cu.CUfunction_attribute.CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK,
-                                    fn,
-                                )
-                                assert lmem == 0, (
-                                    f"H={hidden} cs={cs} {transport} spilled {lmem}B"
-                                )
-                                assert maxt >= threads, (
-                                    f"H={hidden} cs={cs} {transport} maxt={maxt} < {threads}"
-                                )
-                                inspected += 1
-                                break
-                    finally:
-                        cu.cuModuleUnload(mod)
-            assert inspected > 0, (
-                f"no compiled cubin inspected for H={hidden} cs={cs} {transport}"
-            )
+            for emit_mxfp8_dense in (False, True):
+                threads = (((hidden // 8) // cs) + 31) // 32 * 32
+                runner = compile_cluster_allreduce_post_y_norm(
+                    ordinal,
+                    hidden,
+                    4,
+                    0,
+                    1e-20,
+                    torch.bfloat16,
+                    cluster_size=cs,
+                    emit_mxfp8=True,
+                    emit_mxfp8_dense=emit_mxfp8_dense,
+                    has_addend=True,
+                    device_slot_selection=True,
+                    slot_bias=0,
+                    release_dependents=True,
+                    transport=transport,
+                )
+                load_programs(runner)
+                inspected = 0
+                for pk in program_keys(runner):
+                    for obj_path in glob.glob(
+                        os.path.join(cache_dir, "**", f"*{pk.key}*.o"), recursive=True
+                    ):
+                        data = open(obj_path, "rb").read()
+                        pos = data.find(b"\x50\xed\x55\xba")
+                        if pos < 0:
+                            continue
+                        err, mod = cu.cuModuleLoadData(data[pos:])
+                        assert err == cu.CUresult.CUDA_SUCCESS
+                        try:
+                            for nm in sorted(
+                                set(re.findall(rb"[A-Za-z_][A-Za-z0-9_$]{6,200}", data))
+                            ):
+                                e2, fn = cu.cuModuleGetFunction(mod, nm)
+                                if e2 == cu.CUresult.CUDA_SUCCESS:
+                                    _, lmem = cu.cuFuncGetAttribute(
+                                        cu.CUfunction_attribute.CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES,
+                                        fn,
+                                    )
+                                    _, maxt = cu.cuFuncGetAttribute(
+                                        cu.CUfunction_attribute.CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK,
+                                        fn,
+                                    )
+                                    assert lmem == 0, (
+                                        f"H={hidden} cs={cs} {transport} "
+                                        f"dense={emit_mxfp8_dense} spilled {lmem}B"
+                                    )
+                                    assert maxt >= threads, (
+                                        f"H={hidden} cs={cs} {transport} "
+                                        f"dense={emit_mxfp8_dense} maxt={maxt} < {threads}"
+                                    )
+                                    inspected += 1
+                                    break
+                        finally:
+                            cu.cuModuleUnload(mod)
+                assert inspected > 0, (
+                    f"no compiled cubin inspected for H={hidden} cs={cs} {transport} "
+                    f"dense={emit_mxfp8_dense}"
+                )
 
 
 # ---------------------------------------------------------------------------
@@ -2414,6 +2609,272 @@ def test_cluster_allreduce_post_y_norm_orders_cluster_and_cta_sync_before_pdl_re
     sync_idx = src.rindex("cute.arch.sync_threads()")
     pdl_idx = src.rindex("cute.arch.griddepcontrol_launch_dependents()")
     assert cluster_wait_idx < sync_idx < pdl_idx
+
+
+def test_cluster_allreduce_post_y_norm_pdl_launch_dependents_guard_cpu() -> None:
+    """ClusterMhcAllReducePostYNorm must never emit griddepcontrol_launch_dependents when use_pdl=False."""
+    import ast
+    import re
+    import textwrap
+
+    tree = ast.parse(
+        textwrap.dedent(
+            inspect.getsource(_split_lagged_mod.ClusterMhcAllReducePostYNorm.kernel)
+        )
+    )
+    fn = tree.body[0]
+    assert isinstance(fn, ast.FunctionDef)
+
+    guarded_exprs: list[ast.expr] = []
+    for node in ast.walk(fn):
+        if isinstance(node, ast.If) and any(
+            isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Call)
+            and isinstance(stmt.value.func, ast.Attribute)
+            and stmt.value.func.attr == "griddepcontrol_launch_dependents"
+            for stmt in node.body
+        ):
+            assert (
+                isinstance(node.test, ast.Call)
+                and isinstance(node.test.func, ast.Name)
+                and node.test.func.id == "const_expr"
+                and len(node.test.args) == 1
+            )
+            guarded_exprs.append(node.test.args[0])
+
+    total_launches = sum(
+        1
+        for n in ast.walk(fn)
+        if isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Attribute)
+        and n.func.attr == "griddepcontrol_launch_dependents"
+    )
+    assert total_launches == 2
+    assert len(guarded_exprs) == 2
+
+    for use_pdl in (False, True):
+        for release_dependents in (False, True):
+            for early_release_dependents in (False, True):
+                env = {
+                    "self": SimpleNamespace(
+                        use_pdl=use_pdl,
+                        release_dependents=release_dependents,
+                        early_release_dependents=early_release_dependents,
+                    )
+                }
+                fired = [
+                    bool(eval(compile(ast.Expression(expr), "<ast>", "eval"), {}, env))
+                    for expr in guarded_exprs
+                ]
+                if not use_pdl or not release_dependents:
+                    assert fired == [False, False], (
+                        f"unexpected launch_dependents for use_pdl={use_pdl}, "
+                        f"release_dependents={release_dependents}, "
+                        f"early_release_dependents={early_release_dependents}: {fired}"
+                    )
+                else:
+                    assert sum(fired) == 1, (
+                        f"expected exactly one launch_dependents for use_pdl=True, "
+                        f"release_dependents=True, early={early_release_dependents}, got {fired}"
+                    )
+
+    compile_src = inspect.getsource(compile_cluster_allreduce_post_y_norm)
+    match = re.search(
+        r'"norm\.mhc\.cluster_allreduce_post_y_norm",\s*(\d+),', compile_src
+    )
+    assert match is not None and int(match.group(1)) >= 10
+
+
+@pytest.mark.parametrize("hidden", [4096, 5120])
+@pytest.mark.parametrize("tokens", [1, 2, 3, 5, 130])
+def test_cluster_allreduce_post_y_norm_dense_mxfp8_and_mtail_parity(
+    hidden: int, tokens: int
+) -> None:
+    """Single-GPU simulated Lamport parity for emit_mxfp8_dense=True, min_amax=1e-4,
+    and poisoned 0xAA M-tail UE8M0-127 initialization on non-multiple-of-128 M."""
+    _sm120_required()
+    device = torch.device("cuda", torch.cuda.current_device())
+    ordinal = int(device.index or 0)
+    world_size = 4
+    min_amax = 1e-4
+
+    required_sms = max(
+        36,
+        min(tokens, _split_lagged_mod._CLUSTER_AR_MHC_MAX_ROW_BLOCKS)
+        * cluster_allreduce_cluster_size(tokens),
+    )
+    visible_sms = _split_lagged_mod._available_sm_count(device)
+    if visible_sms is not None and visible_sms < required_sms:
+        pytest.skip(
+            f"requires >= {required_sms} SMs for full-grid Lamport co-residency, "
+            f"device has {visible_sms}"
+        )
+
+    peer_xs, _peer_addends, residual, prev_post, prev_comb, incoming, norm_weight = (
+        _make_mhc_tensors(
+            tokens,
+            hidden,
+            world_size,
+            torch.bfloat16,
+            device,
+            seed=4100 + hidden + tokens * 29,
+        )
+    )
+    # Zero the first 32 norm weights so group 0 produces an all-zero BF16 block,
+    # directly exercising min_amax=1e-4 scale flooring against reference kernels.
+    norm_weight[:32] = 0.0
+
+    shard_packs = tokens * (hidden // 8) + 64
+    region_packs = 128
+    ring_fused = _SimulatedLamportRing(
+        world_size=world_size,
+        shard_packs=shard_packs,
+        region_packs=region_packs,
+        device=device,
+    )
+
+    fused_runner = compile_cluster_allreduce_post_y_norm(
+        ordinal,
+        hidden,
+        world_size,
+        0,
+        1e-20,
+        torch.bfloat16,
+        emit_mxfp8_dense=True,
+        min_amax=min_amax,
+        has_addend=False,
+        device_slot_selection=True,
+        slot_bias=0,
+        release_dependents=True,
+        transport="auto",
+    )
+    post_y_runner = compile_cluster_post_y_norm(
+        ordinal,
+        hidden,
+        False,
+        1e-20,
+        torch.bfloat16,
+        cluster_size=cluster_allreduce_cluster_size(tokens),
+        emit_mxfp8_dense=True,
+        min_amax=min_amax,
+    )
+    load_programs(fused_runner)
+    load_programs(post_y_runner)
+
+    transport = cluster_allreduce_transport(tokens, world_size)
+    if transport == "oneshot":
+        ring_ref = _SimulatedLamportRing(
+            world_size=world_size,
+            shard_packs=shard_packs,
+            region_packs=region_packs,
+            device=device,
+        )
+        ar_launcher = get_oneshot_launcher(
+            "bfloat16",
+            world_size,
+            0,
+            True,
+            True,
+            0,
+            "remote_push_full",
+            256,
+            ordinal,
+            has_addend=False,
+        )
+        ring_fused.populate_remote_peers(slot=0, target_rank=0, peer_xs=peer_xs)
+        ring_ref.populate_remote_peers(slot=0, target_rank=0, peer_xs=peer_xs)
+        ar_out = torch.empty_like(peer_xs[0])
+        ar_launcher(
+            ring_ref.peer_table_address,
+            ring_ref.signal_table_address,
+            peer_xs[0].data_ptr(),
+            ar_out.data_ptr(),
+            tokens * (hidden // 8),
+            region_packs,
+            shard_packs,
+            0,
+            0,
+            0,
+            0,
+            16,
+        )
+    else:
+        ar_out = ring_fused.populate_rsag_remote_peers(
+            slot=0, target_rank=0, peer_xs=peer_xs
+        )
+
+    m_tiles = (tokens + 127) // 128
+    k_tiles = (hidden // 32 + 3) // 4
+    mma_bytes = m_tiles * k_tiles * 512
+
+    out_post = torch.empty_like(residual)
+    y_post = torch.empty_like(peer_xs[0])
+    av_post = torch.empty((tokens, hidden), dtype=torch.uint8, device=device)
+    am_post = torch.full((mma_bytes,), 0xAA, dtype=torch.uint8, device=device)
+    post_y_runner(
+        ar_out,
+        residual,
+        prev_post,
+        prev_comb,
+        incoming,
+        norm_weight,
+        out_post,
+        y_post,
+        a_values=av_post,
+        a_scales_mma=am_post,
+    )
+
+    out_fused = torch.empty_like(residual)
+    y_fused = torch.empty_like(peer_xs[0])
+    av_fused = torch.empty((tokens, hidden), dtype=torch.uint8, device=device)
+    am_fused = torch.full((mma_bytes,), 0xAA, dtype=torch.uint8, device=device)
+    fused_runner(
+        ring_fused.peer_table_address,
+        ring_fused.signal_table_address,
+        peer_xs[0],
+        residual,
+        prev_post,
+        prev_comb,
+        incoming,
+        norm_weight,
+        out_fused,
+        y_fused,
+        shard_packs=shard_packs,
+        payload_ready_region_packs=region_packs,
+        a_values=av_fused,
+        a_scales_mma=am_fused,
+    )
+
+    av_quant = torch.empty_like(av_fused)
+    as_quant = torch.empty((tokens, hidden // 32), dtype=torch.uint8, device=device)
+    am_quant = torch.full((mma_bytes,), 0xAA, dtype=torch.uint8, device=device)
+    quantize_mxfp8_rows_cute(
+        y_fused,
+        av_quant,
+        as_quant,
+        am_quant,
+        expected_m=tokens,
+        min_amax=min_amax,
+    )
+    torch.cuda.synchronize()
+
+    assert torch.equal(out_fused.view(torch.uint16), out_post.view(torch.uint16))
+    assert torch.equal(y_fused.view(torch.uint16), y_post.view(torch.uint16))
+    assert torch.equal(av_fused, av_post)
+    assert torch.equal(av_fused, av_quant)
+    assert torch.equal(am_fused, am_post)
+    assert torch.equal(am_fused, am_quant)
+
+    # Every M-tail byte in [tokens, ceil(tokens/128)*128) must be UE8M0 127 (0x7F),
+    # with zero 0xAA poison remaining, and group 0 must reflect min_amax=1e-4.
+    am_unswizzled = (
+        am_fused.view(m_tiles, k_tiles, 32, 4, 4)
+        .permute(0, 3, 2, 1, 4)
+        .reshape(m_tiles * 128, k_tiles * 4)
+    )
+    assert tokens % 128 != 0
+    assert bool((am_unswizzled[tokens:] == 127).all().item())
+    assert bool((am_unswizzled[:tokens, 0] != 127).all().item())
 
 
 def test_cluster_allreduce_post_y_norm_uses_lamport_graph_epoch_offsets():
