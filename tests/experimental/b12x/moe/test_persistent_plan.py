@@ -426,6 +426,149 @@ def test_persistent_unused_query_fields_validated_and_canonicalized():
     assert _tuning.TUNING.encode_query(q_pre_a) == _tuning.TUNING.encode_query(q_pre_b)
 
 
+def test_persistent_128_rows_contract_and_zero_smem_growth():
+    from b12x.moe._shared.kernels.persistent_layer._layout import (
+        LAYER_MAX_ROWS,
+        LAYER_SUPPORTED_MAX_ROWS,
+        resolve_layer_max_rows,
+    )
+    from b12x.moe._shared.kernels.trellismx_persistent_layer import (
+        TrellisMXPostFFNMegakernel,
+        TrellisMXPreFFNMegakernel,
+    )
+    from b12x.moe._shared.kernels.w4a8_persistent_ffn import (
+        PERSISTENT_FFN_MAX_ROWS,
+        W4A8PersistentFFNMegakernel,
+    )
+    from b12x.moe._shared.kernels.w4a8_persistent_layer import (
+        W4A8PersistentLayerMegakernel,
+    )
+    from b12x.moe.persistent import _tuning
+
+    assert LAYER_SUPPORTED_MAX_ROWS == (8, 16, 96, 128)
+    assert LAYER_MAX_ROWS == 128
+    assert PERSISTENT_FFN_MAX_ROWS == 128
+    assert resolve_layer_max_rows(8) == 8
+    assert resolve_layer_max_rows(16) == 16
+    assert resolve_layer_max_rows(96) == 96
+    assert resolve_layer_max_rows(97) == 128
+    assert resolve_layer_max_rows(112) == 128
+    assert resolve_layer_max_rows(128) == 128
+    with pytest.raises(ValueError, match="LAYER_MAX_ROWS"):
+        resolve_layer_max_rows(129)
+
+    for kind in ("w4a8_layer", "w4a8_ffn", "trellismx_pre_ffn", "trellismx_post_ffn"):
+        q128 = persistent.PersistentQuery(
+            kind=kind,
+            num_experts=384,
+            top_k=6,
+            intermediate=576,
+            max_rows=128,
+            world_size=4,
+        )
+        assert persistent.supports(q128)
+        assert _tuning.normalize_query(q128).max_rows == 128
+        q129 = persistent.PersistentQuery(
+            kind=kind,
+            num_experts=384,
+            top_k=6,
+            intermediate=576,
+            max_rows=129,
+            world_size=4,
+        )
+        assert not persistent.supports(q129)
+
+    for mode in ("full_tail", "ffn_only"):
+        k_layer_96 = W4A8PersistentLayerMegakernel(
+            mode=mode,
+            num_experts=384,
+            top_k=6,
+            intermediate=576,
+            oa=2048,
+            max_rows=96,
+            sm_count=188,
+            csf_inline=True,
+            world_size=4,
+        )
+        k_layer_128 = W4A8PersistentLayerMegakernel(
+            mode=mode,
+            num_experts=384,
+            top_k=6,
+            intermediate=576,
+            oa=2048,
+            max_rows=128,
+            sm_count=188,
+            csf_inline=True,
+            world_size=4,
+        )
+        assert k_layer_128.smem_total_words == k_layer_96.smem_total_words
+        assert k_layer_128.smem_total_words * 4 * 2 <= 49152
+        assert k_layer_128.router_split_k == 5
+
+    k_ffn_96 = W4A8PersistentFFNMegakernel(
+        num_experts=384,
+        top_k=6,
+        intermediate=576,
+        max_rows=96,
+        sm_count=188,
+        csf_inline=True,
+        world_size=4,
+    )
+    k_ffn_128 = W4A8PersistentFFNMegakernel(
+        num_experts=384,
+        top_k=6,
+        intermediate=576,
+        max_rows=128,
+        sm_count=188,
+        csf_inline=True,
+        world_size=4,
+    )
+    assert k_ffn_128.smem_total_words == k_ffn_96.smem_total_words
+    assert k_ffn_128.smem_total_words * 4 * 2 <= 49152
+    assert k_ffn_128.router_split_k == 5
+
+    for mode in ("full_tail", "ffn_only"):
+        k_pre_96 = TrellisMXPreFFNMegakernel(
+            mode=mode,
+            num_experts=384,
+            top_k=6,
+            intermediate=576,
+            oa=2048,
+            max_rows=96,
+            sm_count=188,
+            world_size=4,
+        )
+        k_pre_128 = TrellisMXPreFFNMegakernel(
+            mode=mode,
+            num_experts=384,
+            top_k=6,
+            intermediate=576,
+            oa=2048,
+            max_rows=128,
+            sm_count=188,
+            world_size=4,
+        )
+        assert k_pre_128.smem_total_words == k_pre_96.smem_total_words
+        assert k_pre_128.smem_total_words * 4 * 2 <= 49152
+
+    k_post_96 = TrellisMXPostFFNMegakernel(
+        num_experts=384,
+        top_k=6,
+        max_rows=96,
+        sm_count=188,
+        world_size=4,
+    )
+    k_post_128 = TrellisMXPostFFNMegakernel(
+        num_experts=384,
+        top_k=6,
+        max_rows=128,
+        sm_count=188,
+        world_size=4,
+    )
+    assert k_post_128.smem_total_words == k_post_96.smem_total_words
+    assert k_post_128.smem_total_words * 4 * 2 <= 49152
+
+
 def test_persistent_tuning_constants_match_kernel_modules():
     from b12x.moe._shared.kernels.persistent_layer import _layout, _push_v2
     from b12x.moe._shared.kernels import trellismx_persistent_layer

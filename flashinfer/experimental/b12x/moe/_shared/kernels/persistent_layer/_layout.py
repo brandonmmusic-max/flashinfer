@@ -236,9 +236,9 @@ LAYER_SUPPORTED_OA = (
     4096,
     8192,
 )  # TP=4 (2048), TP=3 (3072), TP=2 (4096), TP=1 (8192)
-LAYER_SUPPORTED_MAX_ROWS = (8, 16, 96)
+LAYER_SUPPORTED_MAX_ROWS = (8, 16, 96, 128)
 LAYER_SUPPORTED_MODES = ("full_tail", "ffn_only")
-LAYER_MAX_ROWS = 96
+LAYER_MAX_ROWS = 128
 
 LAYER_THREADS = 256
 LAYER_WARPS = 8
@@ -287,14 +287,16 @@ CTRL_WORDS = 32
 
 
 def resolve_layer_max_rows(m_tokens: int) -> int:
-    """Select tiered regime max_rows bucket (8, 16, or 96) for M in 1..96."""
+    """Select tiered regime max_rows bucket (8, 16, 96, or 128) for M in 1..128."""
     m = int(m_tokens)
     if m <= 8:
         return 8
     if m <= 16:
         return 16
-    if m <= LAYER_MAX_ROWS:
+    if m <= 96:
         return 96
+    if m <= LAYER_MAX_ROWS:
+        return 128
     raise ValueError(f"m_tokens={m} exceeds LAYER_MAX_ROWS={LAYER_MAX_ROWS}")
 
 

@@ -43,7 +43,7 @@ FFN-only mode (``mode="ffn_only"``):
 Supports:
   - Both TP=3 (``intermediate=768, oa=3072``) and TP=4 (``intermediate=576, oa=2048``)
   - Both Target (``num_experts=384, top_k=6``) and DSpark Draft (``num_experts=128, top_k=3``)
-  - Decode and short prefill ``M = 1..96`` (tiered regimes ``max_rows in {8, 16, 96}``)
+  - Decode and short prefill ``M = 1..128`` (tiered regimes ``max_rows in {8, 16, 96, 128}``)
   - Dense UE8M0 scales AND branchless predicated inline CSF scales (``csf_inline=True``)
   - CUDA-graph padding skip via ``num_valid_tokens`` and/or ``positions < 0``
 """
@@ -415,7 +415,7 @@ class W4A8PersistentLayerMegakernel(W4A8PersistentFFNMegakernel):
         self.gate_kp = 20 if self.max_tgs == 1 else 10
         self.gate_tasks_per_tg = self.gate_n_blocks * self.gate_kp
         self.router_n_blocks = num_experts // 16
-        if max_rows == 96:
+        if max_rows > 16:
             self.router_split_k = 5
         elif max_rows == 8:
             self.router_split_k = 5 if num_experts == 384 else 10
@@ -799,6 +799,7 @@ class W4A8PersistentLayerMegakernel(W4A8PersistentFFNMegakernel):
             m0 = Uint32(0)
             m1 = Uint32(0)
             m2 = Uint32(0)
+            m3 = Uint32(0)
             tight_live = Int32(0)
             t_i = Int32(0)
             while t_i < live_m:
@@ -821,12 +822,15 @@ class W4A8PersistentLayerMegakernel(W4A8PersistentFFNMegakernel):
                         m0 = m0 | bit_v
                     elif w_idx == Int32(1):
                         m1 = m1 | bit_v
-                    else:
+                    elif w_idx == Int32(2):
                         m2 = m2 | bit_v
+                    else:
+                        m3 = m3 | bit_v
                 t_i = t_i + Int32(1)
             st_shared_i32(smem_tok_valid + Int32(0), m0.to(Int32))
             st_shared_i32(smem_tok_valid + Int32(4), m1.to(Int32))
             st_shared_i32(smem_tok_valid + Int32(8), m2.to(Int32))
+            st_shared_i32(smem_tok_valid + Int32(12), m3.to(Int32))
             st_shared_i32(smem_mlive, tight_live)
         cute.arch.sync_threads()
 
@@ -946,7 +950,7 @@ class W4A8PersistentLayerMegakernel(W4A8PersistentFFNMegakernel):
                 )
             )
             if cutlass.const_expr(self.oa == 3072):
-                # TP=3 OA=3072: ks=24 (4 k-parts x 6 K128 stages) all the way up to M<=96!
+                # TP=3 OA=3072: ks=24 (4 k-parts x 6 K128 stages) up to M<=128.
                 wob_kp_b = Int32(4)
                 wob_k128_b = Int32(6)
                 wob_rbs_b = Int32(12)
@@ -972,7 +976,7 @@ class W4A8PersistentLayerMegakernel(W4A8PersistentFFNMegakernel):
                 else Int32(PUSH_V2_CHUNKS) * per_chunk_b
             )
             # On r8/r16 (total_wob <= 320 <= grid_ctas): 1-wave lock-free bid dispatch (0 wob_cursor atomics!).
-            # On r96 (total_wob = 640): dynamic wob_cursor pipelines chunk 0..39 behind multi-wave J_WOA!
+            # On r96/r128 (max_dense_tgs > 1, total_wob up to 1280): dynamic wob_cursor pipelines chunk 0..39 behind multi-wave J_WOA.
             lockfree_wob = self.max_dense_tgs == 1 and self.grid_ctas >= 320
             wb_idx = bid
             wob_active = Int32(1)
@@ -1197,7 +1201,7 @@ class W4A8PersistentLayerMegakernel(W4A8PersistentFFNMegakernel):
             # Stage A5 (J_MIX) + Stage A6/A7 (J_XNORM + 64-row J_GATE + 1-CTA/tok J_ROUTE)
             # - r8/r16 (max_tgs==1): J_XNORM is FUSED into J_GATE; J_GATE, SH1, J_ROUTE,
             #   and J_MIX run on completely disjoint lock-free CTA ranges!
-            # - r96 (max_tgs>1): lock-free vectorized 2-tok/CTA J_XNORM -> lock-free
+            # - r96/r128 (max_tgs>1): lock-free vectorized 2-tok/CTA J_XNORM -> lock-free
             #   64-row L2-cached J_GATE + 1-CTA/tok J_ROUTE!
             # -----------------------------------------------------------------
             if tid_o == Int32(0):
@@ -1804,7 +1808,7 @@ def _compile_w4a8_persistent_layer_cached(
             Float32(0.0),  # pm_min_amax
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "moe.w4a8.persistent_layer", 41, key
+                "moe.w4a8.persistent_layer", 42, key
             ),
         )
         # Eagerly materialize CUDA module on this device before multi-GPU collective launch

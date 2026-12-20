@@ -37,7 +37,7 @@ PERSISTENT_KINDS: tuple[str, ...] = (
     "trellismx_post_ffn",
 )
 _LAYER_HIDDEN = 5120
-_SUPPORTED_MAX_ROWS = (8, 16, 96)
+_SUPPORTED_MAX_ROWS = (8, 16, 96, 128)
 _SUPPORTED_MODES = ("full_tail", "ffn_only")
 _SUPPORTED_SCORE_FUNCS = ("sqrtsoftplus", "sigmoid")
 _SUPPORTED_WORLD_SIZES = (1, 2, 3, 4)
