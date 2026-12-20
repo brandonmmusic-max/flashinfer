@@ -2363,7 +2363,6 @@ class ReadOnlyFnFusedM18:
                         pre,
                         post,
                         comb,
-                        lane0_only=True,
                     )
             else:
                 # 1 warp per token in parallel across all 8 warps (4-way pipelined L2 loads).
@@ -2422,7 +2421,6 @@ class ReadOnlyFnFusedM18:
                         post,
                         comb,
                         tokens=tokens,
-                        lane0_only=False,
                     )
             if cutlass.const_expr(self.has_done_flag):
                 cute.arch.sync_threads()
@@ -2431,6 +2429,29 @@ class ReadOnlyFnFusedM18:
             if const_expr(self.use_pdl and self.wait_pdl):
                 cute.arch.sync_threads()
                 cute.arch.griddepcontrol_launch_dependents()
+
+    @cute.jit
+    def _sinkhorn_lane0(
+        self,
+        row_fin: Int32,
+        lane: Int32,
+        value: Float32,
+        inv: Float32,
+        scale: cute.Tensor,
+        bias: cute.Tensor,
+        comb: cute.Tensor,
+    ):
+        _sinkhorn_4x4_lane0(
+            row_fin,
+            lane,
+            value,
+            inv,
+            scale,
+            bias,
+            comb,
+            Float32(self.hc_eps),
+            self.sinkhorn_iters,
+        )
 
     @cute.jit
     def _sinkhorn_warp_parallel(
@@ -2473,8 +2494,7 @@ class ReadOnlyFnFusedM18:
         pre: cute.Tensor,
         post: cute.Tensor,
         comb: cute.Tensor,
-        tokens: Int32 = Int32(1),
-        lane0_only: bool = True,
+        tokens: Int32 | None = None,
     ):
         square = Float32(cute.arch.shuffle_sync(value, Int32(0)))
         inv = cute.math.rsqrt(
@@ -2501,31 +2521,11 @@ class ReadOnlyFnFusedM18:
                     fastmath=True,
                 )
             )
-        if const_expr(lane0_only):
-            _sinkhorn_4x4_lane0(
-                row_fin,
-                lane,
-                value,
-                inv,
-                scale,
-                bias,
-                comb,
-                Float32(self.hc_eps),
-                self.sinkhorn_iters,
-            )
+        if const_expr(tokens is None):
+            self._sinkhorn_lane0(row_fin, lane, value, inv, scale, bias, comb)
         else:
             if tokens <= Int32(4):
-                _sinkhorn_4x4_lane0(
-                    row_fin,
-                    lane,
-                    value,
-                    inv,
-                    scale,
-                    bias,
-                    comb,
-                    Float32(self.hc_eps),
-                    self.sinkhorn_iters,
-                )
+                self._sinkhorn_lane0(row_fin, lane, value, inv, scale, bias, comb)
             else:
                 self._sinkhorn_warp_parallel(
                     row_fin, lane, value, inv, scale, bias, comb
