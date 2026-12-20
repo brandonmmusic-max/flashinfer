@@ -215,12 +215,15 @@ def test_tensor_core_projection_needs_no_workspace(output_dtype):
 
 
 def test_sm121_wide_n_decode_defaults_to_256_simt_threads():
+    import torch
+
     gb10 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
     rtx = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell")
     sm120_128 = DeviceIdentity("nvidia", (12, 0), 128, "Synthetic SM120 128SM")
     sm120_127 = DeviceIdentity("nvidia", (12, 0), 127, "Synthetic SM120 127SM")
     rtx5080 = DeviceIdentity("nvidia", (12, 0), 84, "RTX 5080")
     sm103 = DeviceIdentity("nvidia", (10, 3), 148, "NVIDIA B300")
+    has_fp32_torch = hasattr(torch.ops.aten.mm, "dtype_out")
     wide = replace(
         query(),
         max_rows=8,
@@ -246,34 +249,185 @@ def test_sm121_wide_n_decode_defaults_to_256_simt_threads():
     for high_sm in (rtx, sm120_128):
         for out_dtype in ("float32", "bfloat16"):
             q_wide = replace(wide, output_dtype=out_dtype)
-            assert TUNING.default_config(q_wide, high_sm) == GemvConfig(backend="torch")
-            assert TUNING.default_config(
-                replace(q_wide, max_rows=2), high_sm
-            ) == GemvConfig(backend="torch")
+            expected_decode = (
+                GemvConfig(backend="torch")
+                if (out_dtype == "bfloat16" or has_fp32_torch)
+                else GemvConfig(backend="simt", rows_per_tile=8, block_threads=128)
+            )
+            assert TUNING.default_config(q_wide, high_sm) == expected_decode
+            assert (
+                TUNING.default_config(replace(q_wide, max_rows=2), high_sm)
+                == expected_decode
+            )
             assert TUNING.default_config(
                 replace(q_wide, max_rows=1), high_sm
-            ) == GemvConfig(backend="tc", split_k=1)
-    assert TUNING.default_config(replace(wide, max_rows=1), sm120_127) == GemvConfig(
-        backend="simt", rows_per_tile=8, block_threads=128
-    )
-    assert TUNING.default_config(
-        replace(wide, output_dtype="bfloat16", max_rows=1), sm120_127
-    ) == GemvConfig(backend="simt", rows_per_tile=8, block_threads=128)
-    assert TUNING.default_config(replace(wide, max_rows=1), sm103) == GemvConfig(
-        backend="simt", rows_per_tile=8, block_threads=128
-    )
-    wide_lm = replace(wide, out_features=64640)
-    for out_dtype in ("float32", "bfloat16"):
-        for m in (17, 32, 48, 64):
-            cfg_prefill = TUNING.default_config(
-                replace(wide_lm, max_rows=m, output_dtype=out_dtype), rtx
+            ) == GemvConfig(backend="simt", rows_per_tile=8, block_threads=128)
+    for dev in (gb10, rtx5080, sm120_127, sm103, None):
+        expected_m1 = (
+            GemvConfig(backend="simt", rows_per_tile=8, block_threads=256)
+            if dev == gb10
+            else GemvConfig(backend="simt", rows_per_tile=8, block_threads=128)
+        )
+        for out_dtype in ("float32", "bfloat16"):
+            assert (
+                TUNING.default_config(
+                    replace(wide, output_dtype=out_dtype, max_rows=1), dev
+                )
+                == expected_m1
             )
-            assert cfg_prefill.backend == "prefill"
     narrow = replace(wide, out_features=384)
     assert TUNING.default_config(narrow, gb10) == GemvConfig(backend="tc", split_k=4)
     assert TUNING.default_config(replace(narrow, max_rows=4), gb10) == GemvConfig(
         backend="simt", rows_per_tile=4, block_threads=128
     )
+
+
+def test_sm120_wide_weight_decode_defaults_and_boundaries():
+    import torch
+
+    rtx_pro = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell")
+    rtx5090 = DeviceIdentity("nvidia", (12, 0), 170, "NVIDIA GeForce RTX 5090")
+    sm120_128 = DeviceIdentity("nvidia", (12, 0), 128, "Synthetic SM120 128SM")
+    sm120_127 = DeviceIdentity("nvidia", (12, 0), 127, "Synthetic SM120 127SM")
+    rtx5080 = DeviceIdentity("nvidia", (12, 0), 84, "RTX 5080")
+    sm120_low = DeviceIdentity("nvidia", (12, 0), 48, "SM120-48SM")
+    sm120_no_sm = SimpleNamespace(compute_capability=(12, 0))
+    gb10 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+    sm121_high = DeviceIdentity("nvidia", (12, 1), 188, "Synthetic SM121 188SM")
+    sm103 = DeviceIdentity("nvidia", (10, 3), 148, "NVIDIA B300")
+    sm89 = DeviceIdentity("nvidia", (8, 9), 128, "SM89")
+    has_fp32_torch = hasattr(torch.ops.aten.mm, "dtype_out")
+
+    def assert_invariants(q: GemvQuery, device) -> GemvConfig:
+        cfg = TUNING.default_config(q, device)
+        TUNING.validate_config(q, cfg, device)
+        TUNING.parameter_space(q, device).validate(TUNING.config_payload(cfg))
+        selected = {c for _, c in TUNING.choices(q, device)}
+        off_selected = {
+            c for _, c in TUNING.choices(replace(q, autotune_effort="off"), device)
+        }
+        audit_selected = {
+            c for _, c in TUNING.choices(replace(q, autotune_effort="audit"), device)
+        }
+        assert cfg in selected
+        assert off_selected == {cfg}
+        assert selected <= audit_selected
+        return cfg
+
+    simt_128 = GemvConfig(backend="simt", rows_per_tile=8, block_threads=128)
+    simt_256 = GemvConfig(backend="simt", rows_per_tile=8, block_threads=256)
+    torch_cfg = GemvConfig(backend="torch")
+
+    # High-SM SM120 (>=128 SMs) wide >128 MiB BF16 projections default M=2..8 to torch
+    # while leaving M=1 on SIMT and keeping TUNING.choices unpruned.
+    for dev in (rtx_pro, rtx5090, sm120_128):
+        for n, k in (
+            (32320, 5120),  # DeepSeek TP4 vocab shard (315.6 MiB)
+            (16160, 5120),  # DeepSeek TP8 vocab shard (157.8 MiB)
+            (18992, 4096),  # Qwen TP8 vocab shard (148.4 MiB)
+            (151936, 4096),  # Qwen TP1 vocab head (1.16 GiB)
+            (16400, 4096),  # Just above 128 MiB (128.125 MiB)
+            (8192, 8224),  # Minimum out_features=8192 just above 128 MiB (128.5 MiB)
+        ):
+            assert _weight_bytes(replace(query(), out_features=n, in_features=k)) > (
+                128 << 20
+            )
+            for out_dtype in ("bfloat16", "float32"):
+                expected_decode = (
+                    torch_cfg
+                    if (out_dtype == "bfloat16" or has_fp32_torch)
+                    else simt_128
+                )
+                q_m1 = replace(
+                    query(),
+                    max_rows=1,
+                    in_features=k,
+                    out_features=n,
+                    output_dtype=out_dtype,
+                )
+                assert assert_invariants(q_m1, dev) == simt_128
+                for rows in (2, 4, 8):
+                    q_dec = replace(q_m1, max_rows=rows)
+                    assert assert_invariants(q_dec, dev) == expected_decode
+                    choices_dev = {c for _, c in TUNING.choices(q_dec, dev)}
+                    assert simt_128 in choices_dev
+
+    # Non-qualifying devices remain unchanged on >128 MiB wide decode shapes.
+    q_lm = replace(
+        query(),
+        max_rows=8,
+        in_features=5120,
+        out_features=32320,
+        output_dtype="bfloat16",
+    )
+    for dev, expected in (
+        (sm120_127, simt_128),
+        (rtx5080, simt_128),
+        (sm120_low, simt_256),
+        (sm120_no_sm, simt_128),
+        (gb10, simt_256),
+        (sm121_high, simt_128),
+        (sm103, simt_128),
+        (sm89, simt_128),
+        (None, simt_128),
+    ):
+        for out_dtype in ("bfloat16", "float32"):
+            assert (
+                assert_invariants(replace(q_lm, output_dtype=out_dtype), dev)
+                == expected
+            )
+
+    # Exact 128 MiB weight boundary, skinny-N, short-K, and K=16 grid.y-overflow shapes
+    # remain on SIMT and never route K=16 >128 MiB queries into SmallK16GemmKernel.
+    for n, k in (
+        (16384, 4096),  # Exact 128 MiB (not strictly > 128 MiB)
+        (8192, 8192),  # Exact 128 MiB (not strictly > 128 MiB)
+        (4096, 32768),  # 256 MiB, but out_features < 8192
+        (262144, 512),  # 256 MiB, but in_features < 1024
+        (65537 * 64, 16),  # >128 MiB K=16 shape where SmallK16GemmKernel grid.y > 65535
+    ):
+        for rows in (1, 2, 4, 8):
+            q_excl = replace(
+                query(),
+                max_rows=rows,
+                in_features=k,
+                out_features=n,
+                output_dtype="bfloat16",
+            )
+            assert assert_invariants(q_excl, rtx_pro) == simt_128
+
+    # Torch-ineligible queries fall back cleanly to SIMT; biased BF16 stays torch.
+    q_fp32_bias = replace(q_lm, output_dtype="float32", bias_dtype="float32")
+    assert assert_invariants(q_fp32_bias, rtx_pro) == simt_128
+    q_fp32_w = replace(q_lm, weight_dtype="float32", output_dtype="float32")
+    assert assert_invariants(q_fp32_w, rtx_pro) == simt_128
+    q_bf16_bias = replace(q_lm, output_dtype="bfloat16", bias_dtype="bfloat16")
+    assert assert_invariants(q_bf16_bias, rtx_pro) == torch_cfg
+
+    # Prefill wide_lm_no_torch (out_features >= 32768, M=17..64, K%128==0 and K%128!=0),
+    # M=9..16 torch, and grid.y-exceeding out_features remain intact on 188-SM SM120.
+    for n in (32768, 64640):
+        for k in (5120, 5184):
+            for out_dtype in ("bfloat16", "float32"):
+                for m in (17, 32, 48, 64):
+                    cfg_prefill = assert_invariants(
+                        replace(
+                            q_lm,
+                            max_rows=m,
+                            in_features=k,
+                            out_features=n,
+                            output_dtype=out_dtype,
+                        ),
+                        rtx_pro,
+                    )
+                    assert cfg_prefill.backend == "prefill"
+                    if k % 128 == 0:
+                        assert cfg_prefill.prefill_tile is not None
+                    else:
+                        assert cfg_prefill.prefill_tile is None
+    assert assert_invariants(replace(q_lm, max_rows=12), rtx_pro) == torch_cfg
+    q_huge_n = replace(q_lm, max_rows=4, in_features=1024, out_features=65536 * 64)
+    assert assert_invariants(q_huge_n, rtx_pro) == torch_cfg
 
 
 def test_large_n_prefill_exposes_tk128_tiles_and_validates_prefill_tile():
