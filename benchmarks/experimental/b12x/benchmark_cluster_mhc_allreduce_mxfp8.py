@@ -494,7 +494,7 @@ def _tp4_ar_worker(
 ) -> None:
     from b12x._lib.compile_plan import load_programs
     from b12x._lib.quant.mxfp8_rows import quantize_mxfp8_rows_cute
-    from b12x.comm.pcie import PCIeOneshotAllReducePool
+    from b12x.comm.pcie.pcie_oneshot import PCIeOneshotAllReducePool
     from b12x.norm.mhc import _split_lagged as sl
 
     torch.cuda.set_device(rank)
