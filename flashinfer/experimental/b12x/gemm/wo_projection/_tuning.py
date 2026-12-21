@@ -728,6 +728,27 @@ def _sm121_plain_a16_default_eligible(query, device) -> bool:
     )
 
 
+def _prefill_128x256_config(a_variant: str, b_variant: str) -> WoProjectionConfig:
+    """Return the unswapped (128, 256, 64) prefill default config for explicit variants."""
+    return WoProjectionConfig(
+        wo_a_mma_tiler_mn=(128, 256),
+        wo_b_mma_tiler_mn=(128, 256),
+        wo_a_tile_k=64,
+        wo_b_tile_k=64,
+        wo_a_swap_ab=False,
+        wo_b_swap_ab=False,
+        wo_a_evict_first=False,
+        wo_b_evict_first=False,
+        wo_a_large_m_unroll=True,
+        wo_b_large_m_unroll=True,
+        wo_a_preserve_raster=True,
+        wo_b_preserve_raster=True,
+        wo_a_prefill_variant=a_variant,
+        wo_b_prefill_variant=b_variant,
+        programmatic_serialization=False,
+    )
+
+
 def _sm121_dense_default_config(query, device, dense_geo):
     """Select SM121 (GB10, 48 SMs, 24 MiB L2) prefill WO defaults."""
     m = query.max_tokens
@@ -749,23 +770,7 @@ def _sm121_dense_default_config(query, device, dense_geo):
         and 64 in dense_geo["a_tile_ks"]
         and 64 in dense_geo["b_tile_ks"]
     ):
-        return WoProjectionConfig(
-            wo_a_mma_tiler_mn=(128, 256),
-            wo_b_mma_tiler_mn=(128, 256),
-            wo_a_tile_k=64,
-            wo_b_tile_k=64,
-            wo_a_swap_ab=False,
-            wo_b_swap_ab=False,
-            wo_a_evict_first=False,
-            wo_b_evict_first=False,
-            wo_a_large_m_unroll=True,
-            wo_b_large_m_unroll=True,
-            wo_a_preserve_raster=True,
-            wo_b_preserve_raster=True,
-            wo_a_prefill_variant="v15_241_dp",
-            wo_b_prefill_variant="v15_241_dp",
-            programmatic_serialization=False,
-        )
+        return _prefill_128x256_config("v15_241_dp", "v15_241_dp")
     a_128_ctas = query.groups * ((m + 127) // 128) * ((query.rank + 127) // 128)
     b_128_ctas = ((m + 127) // 128) * ((query.hidden + 127) // 128)
     if (
@@ -849,8 +854,7 @@ def _default(query, device):
                 wo_b_warps=8 if query.max_tokens <= 8 else 4,
             )
         wo_b_tn = 32 if query.max_tokens >= 25 else 16
-        sm_count = _device_sm_count(device)
-        if sm_count <= 0 or not _is_high_sm_sm120_device(device):
+        if not _is_high_sm_sm120_device(device):
             warps = 8 if query.max_tokens <= 8 else 4
             return WoProjectionConfig(
                 backend="a16_tc_gemv",
@@ -859,19 +863,22 @@ def _default(query, device):
                 wo_a_warps=warps,
                 wo_b_warps=warps,
             )
-        n_blocks = query.groups * ((query.rank + 15) // 16)
-        can_split_k2 = (
-            n_blocks <= min(192, (sm_count // 2) * 2)
-            and (query.group_width // 64) % 2 == 0
-        )
-        wo_a_sk = 2 if (25 <= query.max_tokens <= 32 and can_split_k2) else 1
-        wo_a_w = 8
+        wo_a_sk = 1
+        if 25 <= query.max_tokens <= 32:
+            sm_count = _device_sm_count(device)
+            n_blocks = query.groups * ((query.rank + 15) // 16)
+            can_split_k2 = (
+                n_blocks <= min(192, (sm_count // 2) * 2)
+                and (query.group_width // 64) % 2 == 0
+            )
+            if can_split_k2:
+                wo_a_sk = 2
         wo_b_w = 8 if (query.max_tokens <= 8 or 25 <= query.max_tokens <= 32) else 4
         return WoProjectionConfig(
             backend="a16_tc_gemv",
             decode_tile_n=wo_b_tn,
             wo_a_split_k=wo_a_sk,
-            wo_a_warps=wo_a_w,
+            wo_a_warps=8,
             wo_b_warps=wo_b_w,
         )
     dense_geo = _dense_autotune_geometry(query, device)
@@ -901,22 +908,9 @@ def _default(query, device):
             b_sk = streamk_should_auto_enable(
                 m, query.hidden, 1, query.groups * query.rank, sm_count
             )
-            return WoProjectionConfig(
-                wo_a_mma_tiler_mn=(128, 256),
-                wo_b_mma_tiler_mn=(128, 256),
-                wo_a_tile_k=64,
-                wo_b_tile_k=64,
-                wo_a_swap_ab=False,
-                wo_b_swap_ab=False,
-                wo_a_evict_first=False,
-                wo_b_evict_first=False,
-                wo_a_large_m_unroll=True,
-                wo_b_large_m_unroll=True,
-                wo_a_preserve_raster=True,
-                wo_b_preserve_raster=True,
-                wo_a_prefill_variant="v15_241_sk" if a_sk else "v15_241_dp",
-                wo_b_prefill_variant="v15_241_sk" if b_sk else "v15_241_dp",
-                programmatic_serialization=False,
+            return _prefill_128x256_config(
+                "v15_241_sk" if a_sk else "v15_241_dp",
+                "v15_241_sk" if b_sk else "v15_241_dp",
             )
         return WoProjectionConfig(
             wo_a_mma_tiler_mn=dense_geo["def_a_tile"],

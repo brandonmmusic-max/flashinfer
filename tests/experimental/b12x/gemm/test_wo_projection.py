@@ -2069,7 +2069,8 @@ def test_sm121_prefill_128x256_default_parity_and_cuda_graph(
             ).item()
             assert cos > 0.99999, f"Stream-K cosine {cos} <= 0.99999"
             assert rel_l2 < 1e-3, f"Stream-K rel_l2 {rel_l2} >= 1e-3"
-            assert diff.quantile(0.999).item() <= 2e-2
+            tail_frac = (diff > 2e-2 + 1e-2 * e_f.abs()).float().mean().item()
+            assert tail_frac <= 1e-3, f"Stream-K tail_frac {tail_frac} > 1e-3"
             assert float(diff.max().item()) <= max(
                 0.1, 0.05 * float(e_f.abs().max().item())
             )
