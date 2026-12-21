@@ -2161,11 +2161,11 @@ def test_sm120_small_expert_w4a8_expanded_csf_default_and_sm121_invariance():
 
             cfg_sm121 = TUNING.default_config(q, sm121)
             validate_moe_decode_config(q, cfg_sm121, sm121)
-            if prequant:
-                # Compact N64 prefill on SM121 retains inline CSF in _csf_default_config.
+            if prequant or cfg_sm121.dynamic_tile_m == 128:
+                # Compact N64 prefill and SM121 W4A8 M128 prefill retain inline CSF.
                 assert cfg_sm121.csf_inline_scales is True
             else:
-                # Non-compact SM121 dynamic only enables inline CSF for M16/M32.
+                # Non-compact SM121 M64 dynamic keeps expanded CSF scales.
                 assert cfg_sm121.csf_inline_scales is False
 
             for non_sm120 in (sm103, None):
