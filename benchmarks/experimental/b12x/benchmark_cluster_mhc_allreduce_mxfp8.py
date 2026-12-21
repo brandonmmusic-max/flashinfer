@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import argparse
 from datetime import timedelta
+import inspect
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -176,9 +178,6 @@ def _run_post_y_mode(args: argparse.Namespace) -> None:
             out = torch.empty_like(residual)
             y = torch.empty_like(x)
             a_values = torch.empty((tokens, hidden), dtype=torch.uint8, device=device)
-            a_scales = torch.empty(
-                (tokens, hidden // 32), dtype=torch.uint8, device=device
-            )
             a_scales_mma = torch.empty((mma_bytes,), dtype=torch.uint8, device=device)
 
             unfused_runner = compile_cluster_post_y_norm(
@@ -217,7 +216,7 @@ def _run_post_y_mode(args: argparse.Namespace) -> None:
                 quantize_mxfp8_rows_cute(
                     y,
                     a_values,
-                    a_scales,
+                    None,
                     a_scales_mma,
                     expected_m=tokens,
                     min_amax=1e-4,
@@ -258,6 +257,23 @@ def _run_post_y_mode(args: argparse.Namespace) -> None:
             )
 
 
+def _resolve_cluster_ar_spec_version(sl, supports_dense: bool) -> int:
+    spec_ver = getattr(sl, "_CLUSTER_AR_POST_Y_NORM_SPEC_VERSION", None)
+    if spec_ver is not None:
+        return int(spec_ver)
+    try:
+        src = inspect.getsource(sl.compile_cluster_allreduce_post_y_norm)
+        match = re.search(
+            r'"norm\.mhc\.cluster_allreduce_post_y_norm",\s*(\d+),',
+            src,
+        )
+        if match is not None:
+            return int(match.group(1))
+    except Exception:
+        pass
+    return 10 if supports_dense else 9
+
+
 def _compile_raw_cluster_ar_runner(
     *,
     ordinal: int,
@@ -290,43 +306,101 @@ def _compile_raw_cluster_ar_runner(
     from b12x.norm.mhc import _split_lagged as sl
 
     supports_dense = bool(getattr(sl, "MHC_CLUSTER_AR_SUPPORTS_MXFP8_DENSE", False))
+    if emit_mxfp8_dense and not supports_dense:
+        raise RuntimeError(
+            "emit_mxfp8_dense is unavailable on this checkout of ClusterMhcAllReducePostYNorm"
+        )
+    shared_ptr_args = getattr(sl, "_cluster_allreduce_post_y_norm_ptr_args", None)
     scale_align = 4 if supports_dense else 16
+
+    def _build_ptr_args(
+        peer_tbl: int,
+        sig_tbl: int,
+        x_ptr: int,
+        add_ptr: int,
+        residual_ptr: int,
+        prev_post_ptr: int,
+        prev_comb_ptr: int,
+        incoming_ptr: int,
+        norm_weight_ptr: int,
+        out_ptr: int,
+        y_ptr: int,
+        a_values_ptr: int,
+        a_scales_ptr: int,
+        a_scales_mma_ptr: int,
+    ):
+        if shared_ptr_args is not None:
+            return shared_ptr_args(
+                peer_tbl,
+                sig_tbl,
+                x_ptr,
+                add_ptr,
+                residual_ptr,
+                prev_post_ptr,
+                prev_comb_ptr,
+                incoming_ptr,
+                norm_weight_ptr,
+                BFloat16,
+                out_ptr,
+                y_ptr,
+                a_values_ptr,
+                a_scales_ptr,
+                a_scales_mma_ptr,
+            )
+        ptrs = (
+            make_ptr(
+                cutlass.Uint64, int(peer_tbl), cute.AddressSpace.gmem, assumed_align=8
+            ),
+            make_ptr(
+                cutlass.Uint64, int(sig_tbl), cute.AddressSpace.gmem, assumed_align=8
+            ),
+            make_ptr(BFloat16, x_ptr, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(BFloat16, add_ptr, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(BFloat16, residual_ptr, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(Float32, prev_post_ptr, cute.AddressSpace.gmem, assumed_align=4),
+            make_ptr(Float32, prev_comb_ptr, cute.AddressSpace.gmem, assumed_align=4),
+            make_ptr(Float32, incoming_ptr, cute.AddressSpace.gmem, assumed_align=4),
+            make_ptr(
+                BFloat16, norm_weight_ptr, cute.AddressSpace.gmem, assumed_align=4
+            ),
+            make_ptr(BFloat16, out_ptr, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(BFloat16, y_ptr, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(Uint32, a_values_ptr, cute.AddressSpace.gmem, assumed_align=16),
+            make_ptr(
+                Uint8, a_scales_ptr, cute.AddressSpace.gmem, assumed_align=scale_align
+            ),
+        )
+        if supports_dense:
+            return (
+                *ptrs,
+                make_ptr(
+                    Uint8,
+                    a_scales_mma_ptr,
+                    cute.AddressSpace.gmem,
+                    assumed_align=scale_align,
+                ),
+            )
+        return ptrs
+
+    kernel_kwargs: dict[str, object] = {
+        "cluster_size": cluster_size,
+        "emit_mxfp8": emit_mxfp8,
+        "has_addend": False,
+        "device_slot_selection": True,
+        "slot_bias": 0,
+        "release_dependents": True,
+        "use_pdl": True,
+        "transport": transport,
+    }
     if supports_dense:
-        kernel = sl.ClusterMhcAllReducePostYNorm(
-            hidden,
-            world_size,
-            rank,
-            1e-20,
-            True,
-            cluster_size=cluster_size,
-            emit_mxfp8=emit_mxfp8,
-            emit_mxfp8_dense=emit_mxfp8_dense,
-            min_amax=min_amax,
-            emit_scale_rows=emit_mxfp8 and not emit_mxfp8_dense,
-            has_addend=False,
-            device_slot_selection=True,
-            slot_bias=0,
-            release_dependents=True,
-            use_pdl=True,
-            transport=transport,
+        kernel_kwargs.update(
+            {
+                "emit_mxfp8_dense": emit_mxfp8_dense,
+                "min_amax": min_amax,
+                "emit_scale_rows": emit_mxfp8 and not emit_mxfp8_dense,
+            }
         )
-        fake = (
-            make_ptr(cutlass.Uint64, 16, cute.AddressSpace.gmem, assumed_align=8),
-            make_ptr(cutlass.Uint64, 16, cute.AddressSpace.gmem, assumed_align=8),
-            make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
-            make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
-            make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
-            make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=4),
-            make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(Uint32, 16, cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=scale_align),
-            make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=scale_align),
-        )
-        spec_key = (
+        spec_key: tuple[object, ...] = (
             "bench_raw",
             hidden,
             world_size,
@@ -337,42 +411,7 @@ def _compile_raw_cluster_ar_runner(
             min_amax,
             transport,
         )
-        spec_ver = 10
     else:
-        if emit_mxfp8_dense:
-            raise RuntimeError(
-                "emit_mxfp8_dense is unavailable on this checkout of ClusterMhcAllReducePostYNorm"
-            )
-        kernel = sl.ClusterMhcAllReducePostYNorm(
-            hidden,
-            world_size,
-            rank,
-            1e-20,
-            True,
-            cluster_size=cluster_size,
-            emit_mxfp8=emit_mxfp8,
-            has_addend=False,
-            device_slot_selection=True,
-            slot_bias=0,
-            release_dependents=True,
-            use_pdl=True,
-            transport=transport,
-        )
-        fake = (
-            make_ptr(cutlass.Uint64, 16, cute.AddressSpace.gmem, assumed_align=8),
-            make_ptr(cutlass.Uint64, 16, cute.AddressSpace.gmem, assumed_align=8),
-            make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
-            make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
-            make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
-            make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=4),
-            make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(Uint32, 16, cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=scale_align),
-        )
         spec_key = (
             "bench_raw",
             hidden,
@@ -382,7 +421,11 @@ def _compile_raw_cluster_ar_runner(
             emit_mxfp8,
             transport,
         )
-        spec_ver = 9
+    kernel = sl.ClusterMhcAllReducePostYNorm(
+        hidden, world_size, rank, 1e-20, True, **kernel_kwargs
+    )
+    fake = _build_ptr_args(16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16)
+    spec_ver = _resolve_cluster_ar_spec_version(sl, supports_dense)
 
     with torch.cuda.device(ordinal):
         compiled = b12x_compile(
@@ -425,63 +468,31 @@ def _compile_raw_cluster_ar_runner(
         )
         am_t = a_scales_mma if (emit_mxfp8_dense and a_scales_mma is not None) else as_t
         launch_stream = cuda_stream_from_int_or_current(cuda_stream_to_int(stream))
-        ptr_args = [
-            make_ptr(
-                cutlass.Uint64, int(peer_tbl), cute.AddressSpace.gmem, assumed_align=8
-            ),
-            make_ptr(
-                cutlass.Uint64, int(sig_tbl), cute.AddressSpace.gmem, assumed_align=8
-            ),
-            make_ptr(BFloat16, x.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(BFloat16, x.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(
-                BFloat16, residual.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
-            ),
-            make_ptr(
-                Float32, prev_post.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
-            ),
-            make_ptr(
-                Float32, prev_comb.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
-            ),
-            make_ptr(
-                Float32, incoming.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
-            ),
-            make_ptr(
-                BFloat16,
-                norm_weight.data_ptr(),
-                cute.AddressSpace.gmem,
-                assumed_align=4,
-            ),
-            make_ptr(
-                BFloat16, out.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
-            ),
-            make_ptr(BFloat16, y.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(Uint32, av_t.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(
-                Uint8,
-                as_t.data_ptr(),
-                cute.AddressSpace.gmem,
-                assumed_align=scale_align,
-            ),
-        ]
-        if supports_dense:
-            ptr_args.append(
-                make_ptr(
-                    Uint8,
+        run_compiled(
+            compiled,
+            (
+                *_build_ptr_args(
+                    peer_tbl,
+                    sig_tbl,
+                    x.data_ptr(),
+                    x.data_ptr(),
+                    residual.data_ptr(),
+                    prev_post.data_ptr(),
+                    prev_comb.data_ptr(),
+                    incoming.data_ptr(),
+                    norm_weight.data_ptr(),
+                    out.data_ptr(),
+                    y.data_ptr(),
+                    av_t.data_ptr(),
+                    as_t.data_ptr(),
                     am_t.data_ptr(),
-                    cute.AddressSpace.gmem,
-                    assumed_align=scale_align,
-                )
-            )
-        ptr_args.extend(
-            [
+                ),
                 Int64(int(shard_packs)),
                 Int64(int(payload_ready_region_packs)),
                 Int32(tokens),
                 launch_stream,
-            ]
+            ),
         )
-        run_compiled(compiled, tuple(ptr_args))
 
     return attach_programs(run, compiled)
 
@@ -652,7 +663,7 @@ def _tp4_ar_worker(
                             quantize_mxfp8_rows_cute(
                                 y,
                                 a_values,
-                                a_scales,
+                                None,
                                 a_scales_mma,
                                 expected_m=tokens,
                                 min_amax=1e-4,
@@ -709,7 +720,7 @@ def _tp4_ar_worker(
                                             quantize_mxfp8_rows_cute(
                                                 y,
                                                 a_values,
-                                                a_scales,
+                                                None,
                                                 a_scales_mma,
                                                 expected_m=tokens,
                                                 min_amax=1e-4,

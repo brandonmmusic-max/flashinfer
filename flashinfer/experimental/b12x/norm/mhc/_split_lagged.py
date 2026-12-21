@@ -101,11 +101,12 @@ SPLIT_LAGGED_HIDDEN_SIZES = (4096, 5120, 7168)
 CLUSTER_AR_MHC_MAX_TOKENS = 4096
 _CLUSTER_AR_MHC_MAX_ROW_BLOCKS = 128
 CLUSTER_AR_MHC_ONESHOT_MAX_TOKENS = 1
-_CLUSTER_AR_MHC_CLUSTER4_MAX_TOKENS = 2
+_CLUSTER_AR_MHC_CLUSTER4_MAX_TOKENS = 4
 _MAX_CLUSTER_ALLREDUCE_SIZE = 4
 CLUSTER_AR_MHC_WORLD_SIZES = (2, 3, 4, 6, 8)
 CLUSTER_AR_MHC_CLUSTER_SIZES = (1, 2, 4, 8)
 _CLUSTER_AR_MHC_TRANSPORTS = ("oneshot", "rsag")
+_CLUSTER_AR_POST_Y_NORM_SPEC_VERSION = 10
 _PARTIAL_STRIDE = 32
 
 
@@ -116,10 +117,10 @@ def _cluster_ar_row_blocks(tokens: int) -> int:
 def cluster_allreduce_cluster_size(tokens: int) -> int:
     """Return the SM120 CTA-per-row cluster size for ``ClusterMhcAllReducePostYNorm``.
 
-    On SM120 PCIe links, a 4-CTA cluster minimizes tiny-batch latency (``M <= 2``),
+    On SM120 PCIe links, a 4-CTA cluster minimizes tiny-batch latency (``M <= 4``),
     while single-CTA-per-row (``cluster_size=1``) eliminates hardware DSM cluster
     barriers and keeps every warp full-width (32 lanes = 512B coalesced PCIe TLP
-    bursts) for ``M >= 3``.
+    bursts) for ``M >= 5``.
     """
     return (
         _MAX_CLUSTER_ALLREDUCE_SIZE
@@ -2400,11 +2401,21 @@ def _validate_mxfp8_scale_buffers(
     a_scales,
     a_scales_mma,
 ) -> None:
-    if emit_mxfp8 and a_values is None:
-        raise ValueError("emit_mxfp8=True requires a_values to be allocated")
+    if emit_mxfp8:
+        if a_values is None:
+            raise ValueError("emit_mxfp8=True requires a_values to be allocated")
+        required_val_bytes = tokens * hidden
+        actual_val_bytes = int(a_values.numel()) * int(a_values.element_size())
+        if actual_val_bytes < required_val_bytes:
+            raise ValueError(
+                f"a_values requires at least {required_val_bytes} bytes "
+                f"for tokens={tokens}, hidden={hidden}, got {actual_val_bytes}"
+            )
     if emit_mxfp8 and emit_scale_rows:
         if a_scales is None:
             raise ValueError("emit_scale_rows=True requires a_scales to be allocated")
+        if not a_scales.is_contiguous():
+            raise ValueError("a_scales must be contiguous")
         required_scale_bytes = tokens * (hidden // 32)
         actual_scale_bytes = int(a_scales.numel()) * int(a_scales.element_size())
         if actual_scale_bytes < required_scale_bytes:
@@ -4299,6 +4310,53 @@ class ClusterMhcAllReducePostYNorm:
                                         a_scales_mma[Int64(pad_offset)] = Uint8(127)
 
 
+def _cluster_allreduce_post_y_norm_ptr_args(
+    peer_table_address: int,
+    signal_table_address: int,
+    x_ptr: int,
+    add_ptr: int,
+    residual_ptr: int,
+    prev_post_ptr: int,
+    prev_comb_ptr: int,
+    incoming_ptr: int,
+    norm_weight_ptr: int,
+    norm_cute_dt,
+    out_ptr: int,
+    y_ptr: int,
+    a_values_ptr: int,
+    a_scales_ptr: int,
+    a_scales_mma_ptr: int,
+):
+    return (
+        make_ptr(
+            cutlass.Uint64,
+            int(peer_table_address),
+            cute.AddressSpace.gmem,
+            assumed_align=8,
+        ),
+        make_ptr(
+            cutlass.Uint64,
+            int(signal_table_address),
+            cute.AddressSpace.gmem,
+            assumed_align=8,
+        ),
+        make_ptr(BFloat16, x_ptr, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(BFloat16, add_ptr, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(BFloat16, residual_ptr, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(Float32, prev_post_ptr, cute.AddressSpace.gmem, assumed_align=4),
+        make_ptr(Float32, prev_comb_ptr, cute.AddressSpace.gmem, assumed_align=4),
+        make_ptr(Float32, incoming_ptr, cute.AddressSpace.gmem, assumed_align=4),
+        make_ptr(
+            norm_cute_dt, norm_weight_ptr, cute.AddressSpace.gmem, assumed_align=4
+        ),
+        make_ptr(BFloat16, out_ptr, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(BFloat16, y_ptr, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(Uint32, a_values_ptr, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(Uint8, a_scales_ptr, cute.AddressSpace.gmem, assumed_align=4),
+        make_ptr(Uint8, a_scales_mma_ptr, cute.AddressSpace.gmem, assumed_align=4),
+    )
+
+
 @program_cache
 def compile_cluster_allreduce_post_y_norm(
     ordinal: int,
@@ -4355,7 +4413,7 @@ def compile_cluster_allreduce_post_y_norm(
             )
     specs: list[tuple[int, str]] = []
     # Compile the reachable (cluster_size, transport) pairs across all token
-    # regimes: M=1 (oneshot), M=2 (cs=4 rsag/oneshot), and M=3..4096 (cs=1,
+    # regimes: M=1 (oneshot), M=2..4 (cs=4 rsag/oneshot), and M=5..4096 (cs=1,
     # looping up to 32 rows per CTA across 128 row blocks when M > 128).
     # Runtime dispatch clamps requested_cs <= cluster_allreduce_cluster_size(tokens) <= 4,
     # so any cluster_size > _MAX_CLUSTER_ALLREDUCE_SIZE never compiles unreachable cubins.
@@ -4378,21 +4436,8 @@ def compile_cluster_allreduce_post_y_norm(
         specs.append((cs, resolved_t))
     specs = list(dict.fromkeys(specs))
 
-    fake = (
-        make_ptr(cutlass.Uint64, 16, cute.AddressSpace.gmem, assumed_align=8),
-        make_ptr(cutlass.Uint64, 16, cute.AddressSpace.gmem, assumed_align=8),
-        make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
-        make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
-        make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
-        make_ptr(norm_cute_dt, 16, cute.AddressSpace.gmem, assumed_align=4),
-        make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Uint32, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=4),
-        make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=4),
+    fake = _cluster_allreduce_post_y_norm_ptr_args(
+        16, 16, 16, 16, 16, 16, 16, 16, 16, norm_cute_dt, 16, 16, 16, 16, 16
     )
     compiled_by_spec: dict[tuple[int, str], object] = {}
     max_resident_rows_by_spec: dict[tuple[int, str], int | None] = {}
@@ -4444,7 +4489,9 @@ def compile_cluster_allreduce_post_y_norm(
                 Int32(1),
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
-                    "norm.mhc.cluster_allreduce_post_y_norm", 10, key
+                    "norm.mhc.cluster_allreduce_post_y_norm",
+                    _CLUSTER_AR_POST_Y_NORM_SPEC_VERSION,
+                    key,
                 ),
             )
             compiled_by_spec[(cs, resolved_t)] = compiled
@@ -4571,68 +4618,22 @@ def compile_cluster_allreduce_post_y_norm(
         run_compiled(
             raw,
             (
-                make_ptr(
-                    cutlass.Uint64,
-                    int(peer_table_address),
-                    cute.AddressSpace.gmem,
-                    assumed_align=8,
-                ),
-                make_ptr(
-                    cutlass.Uint64,
+                *_cluster_allreduce_post_y_norm_ptr_args(
+                    peer_table_address,
                     sig_addr,
-                    cute.AddressSpace.gmem,
-                    assumed_align=8,
-                ),
-                make_ptr(
-                    BFloat16, x.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
-                ),
-                make_ptr(
-                    BFloat16, add_t.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
-                ),
-                make_ptr(
-                    BFloat16,
+                    x.data_ptr(),
+                    add_t.data_ptr(),
                     residual.data_ptr(),
-                    cute.AddressSpace.gmem,
-                    assumed_align=16,
-                ),
-                make_ptr(
-                    Float32,
                     prev_post.data_ptr(),
-                    cute.AddressSpace.gmem,
-                    assumed_align=4,
-                ),
-                make_ptr(
-                    Float32,
                     prev_comb.data_ptr(),
-                    cute.AddressSpace.gmem,
-                    assumed_align=4,
-                ),
-                make_ptr(
-                    Float32,
                     incoming.data_ptr(),
-                    cute.AddressSpace.gmem,
-                    assumed_align=4,
-                ),
-                make_ptr(
-                    norm_cute_dt,
                     norm_weight.data_ptr(),
-                    cute.AddressSpace.gmem,
-                    assumed_align=4,
-                ),
-                make_ptr(
-                    BFloat16, out.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
-                ),
-                make_ptr(
-                    BFloat16, y.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
-                ),
-                make_ptr(
-                    Uint32, av_t.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
-                ),
-                make_ptr(
-                    Uint8, as_t.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
-                ),
-                make_ptr(
-                    Uint8, am_t.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+                    norm_cute_dt,
+                    out.data_ptr(),
+                    y.data_ptr(),
+                    av_t.data_ptr(),
+                    as_t.data_ptr(),
+                    am_t.data_ptr(),
                 ),
                 Int64(int(shard_packs)),
                 Int64(int(payload_ready_region_packs)),

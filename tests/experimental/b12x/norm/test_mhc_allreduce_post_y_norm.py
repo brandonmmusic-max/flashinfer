@@ -741,10 +741,10 @@ def test_cluster_allreduce_post_y_norm_bit_exact_simulation(
 def test_cluster_allreduce_sizing_and_transport_policy():
     """Verify AllReduce cluster sizing (4/1) and RSAG cutoff (M>=2) leave non-AR sizing at 8/4/1."""
     assert CLUSTER_AR_MHC_ONESHOT_MAX_TOKENS == 1
-    for m in (1, 2):
+    for m in (1, 2, 3, 4):
         assert cluster_allreduce_cluster_size(m) == 4
         assert split_lagged_cluster_size(m) == 8
-    for m in (3, 4, 5, 8, 16):
+    for m in (5, 8, 16):
         assert cluster_allreduce_cluster_size(m) == 1
         assert split_lagged_cluster_size(m) == 8
     for m in (17, 32, 41):
@@ -885,15 +885,15 @@ def test_cluster_allreduce_required_regimes_and_compiled_support_m1_to_m16(monke
     )
     dev = torch.device("cuda", 0)
 
-    # Regime split must stay locked to cluster_allreduce_cluster_size (M<=2 -> cs=4, M>=3 -> cs=1).
+    # Regime split must stay locked to cluster_allreduce_cluster_size (M<=4 -> cs=4, M>=5 -> cs=1).
     for m in range(1, 17):
-        expected_cs = 4 if m <= 2 else 1
+        expected_cs = 4 if m <= 4 else 1
         assert cluster_allreduce_cluster_size(m) == expected_cs
-        if m <= 2:
+        if m <= 4:
             assert _split_lagged_mod._cluster_allreduce_required_regimes(m) == ((4, m),)
         else:
             assert _split_lagged_mod._cluster_allreduce_required_regimes(m) == (
-                (4, 2),
+                (4, 4),
                 (1, m),
             )
         for explicit_cs in (1, 2, 4):
@@ -901,11 +901,11 @@ def test_cluster_allreduce_required_regimes_and_compiled_support_m1_to_m16(monke
                 m, explicit_cs
             ) == ((explicit_cs, m),)
     assert _split_lagged_mod._cluster_allreduce_required_regimes(128) == (
-        (4, 2),
+        (4, 4),
         (1, 128),
     )
     assert _split_lagged_mod._cluster_allreduce_required_regimes(256) == (
-        (4, 2),
+        (4, 4),
         (1, 128),
     )
 
@@ -915,55 +915,56 @@ def test_cluster_allreduce_required_regimes_and_compiled_support_m1_to_m16(monke
             _b12x_max_resident_rows=dict(resident_rows),
         )
 
-    # 1. Compiled kernel missing cs=1 must pass M=1..2 and fail closed for all M=3..16.
-    cs4_only = _make_compiled_stub({(4, "oneshot"): 2, (4, "rsag"): 2})
-    for m in (1, 2):
+    # 1. Compiled kernel missing cs=1 must pass M=1..4 and fail closed for all M=5..16.
+    cs4_only = _make_compiled_stub({(4, "oneshot"): 4, (4, "rsag"): 4})
+    for m in range(1, 5):
         assert supports_cluster_allreduce_post_y_norm(
             dev, m, 5120, torch.bfloat16, 4, compiled_kernel=cs4_only
         )
-    for m in range(3, 17):
+    for m in range(5, 17):
         assert not supports_cluster_allreduce_post_y_norm(
             dev, m, 5120, torch.bfloat16, 4, compiled_kernel=cs4_only
         )
 
-    # 2. Compiled kernel with cs=4 resident capacity == 2 (never dispatched past M=2)
+    # 2. Compiled kernel with cs=4 resident capacity == 4 (never dispatched past M=4)
     #    and sufficient cs=1 capacity must be admitted across M=1..16.
-    cs4_cap2 = _make_compiled_stub({(4, "oneshot"): 2, (4, "rsag"): 2, (1, "rsag"): 16})
+    cs4_cap4 = _make_compiled_stub({(4, "oneshot"): 4, (4, "rsag"): 4, (1, "rsag"): 16})
     for m in range(1, 17):
+        assert supports_cluster_allreduce_post_y_norm(
+            dev, m, 5120, torch.bfloat16, 4, compiled_kernel=cs4_cap4
+        )
+
+    # 3. Compiled kernel with cs=4 resident capacity == 2 passes M=1..2 and rejects M>=3.
+    cs4_cap2 = _make_compiled_stub({(4, "oneshot"): 2, (4, "rsag"): 2, (1, "rsag"): 16})
+    for m in (1, 2):
         assert supports_cluster_allreduce_post_y_norm(
             dev, m, 5120, torch.bfloat16, 4, compiled_kernel=cs4_cap2
         )
-
-    # 3. Compiled kernel with cs=4 resident capacity == 1 passes M=1 and rejects M>=2.
-    cs4_cap1 = _make_compiled_stub({(4, "oneshot"): 1, (4, "rsag"): 1, (1, "rsag"): 16})
-    assert supports_cluster_allreduce_post_y_norm(
-        dev, 1, 5120, torch.bfloat16, 4, compiled_kernel=cs4_cap1
-    )
-    for m in range(2, 17):
-        assert not supports_cluster_allreduce_post_y_norm(
-            dev, m, 5120, torch.bfloat16, 4, compiled_kernel=cs4_cap1
-        )
-
-    # 4. Compiled kernel with under-resident cs=1 (capacity 2) passes M=1..2 and rejects M=3..16.
-    cs1_cap2 = _make_compiled_stub({(4, "oneshot"): 4, (4, "rsag"): 4, (1, "rsag"): 2})
-    for m in (1, 2):
-        assert supports_cluster_allreduce_post_y_norm(
-            dev, m, 5120, torch.bfloat16, 4, compiled_kernel=cs1_cap2
-        )
     for m in range(3, 17):
         assert not supports_cluster_allreduce_post_y_norm(
-            dev, m, 5120, torch.bfloat16, 4, compiled_kernel=cs1_cap2
+            dev, m, 5120, torch.bfloat16, 4, compiled_kernel=cs4_cap2
         )
 
-    # 5. Compiled kernel with cs=1 resident capacity == 3 passes M=1..3 and rejects M=4..16.
-    cs1_cap3 = _make_compiled_stub({(4, "oneshot"): 2, (4, "rsag"): 2, (1, "rsag"): 3})
-    for m in (1, 2, 3):
+    # 4. Compiled kernel with under-resident cs=1 (capacity 4) passes M=1..4 and rejects M=5..16.
+    cs1_cap4 = _make_compiled_stub({(4, "oneshot"): 4, (4, "rsag"): 4, (1, "rsag"): 4})
+    for m in range(1, 5):
         assert supports_cluster_allreduce_post_y_norm(
-            dev, m, 5120, torch.bfloat16, 4, compiled_kernel=cs1_cap3
+            dev, m, 5120, torch.bfloat16, 4, compiled_kernel=cs1_cap4
         )
-    for m in range(4, 17):
+    for m in range(5, 17):
         assert not supports_cluster_allreduce_post_y_norm(
-            dev, m, 5120, torch.bfloat16, 4, compiled_kernel=cs1_cap3
+            dev, m, 5120, torch.bfloat16, 4, compiled_kernel=cs1_cap4
+        )
+
+    # 5. Compiled kernel with cs=1 resident capacity == 5 passes M=1..5 and rejects M=6..16.
+    cs1_cap5 = _make_compiled_stub({(4, "oneshot"): 4, (4, "rsag"): 4, (1, "rsag"): 5})
+    for m in range(1, 6):
+        assert supports_cluster_allreduce_post_y_norm(
+            dev, m, 5120, torch.bfloat16, 4, compiled_kernel=cs1_cap5
+        )
+    for m in range(6, 17):
+        assert not supports_cluster_allreduce_post_y_norm(
+            dev, m, 5120, torch.bfloat16, 4, compiled_kernel=cs1_cap5
         )
 
 
@@ -1189,6 +1190,79 @@ def test_mxfp8_scale_buffer_4byte_alignment_and_shared_mtail_helper_cpu(monkeypa
         assert len(captured_ptrs) == 2
         assert int(captured_ptrs[0][0]._pointer) == int(args_ar[-1].data_ptr())
         assert int(captured_ptrs[1][0]._pointer) == int(args_posty[-1].data_ptr())
+
+        # Undersized a_values and non-contiguous a_scales must fail closed with ValueError,
+        # while canonical 6D permuted (non-contiguous) a_scales_mma views must succeed.
+        short_values = torch.empty((tokens * hidden - 1,), dtype=torch.uint8)
+        for bad_call in (
+            lambda: ar_runner(
+                16,
+                32,
+                *_make_cpu_call_args(tokens, hidden),
+                shard_packs=tokens * (hidden // 8),
+                a_values=short_values,
+                a_scales=valid_scales,
+                a_scales_mma=valid_mma,
+            ),
+            lambda: posty_runner(
+                *_make_cpu_call_args(tokens, hidden),
+                a_values=short_values,
+                a_scales=valid_scales,
+                a_scales_mma=valid_mma,
+            ),
+        ):
+            with pytest.raises(ValueError, match="a_values requires at least"):
+                bad_call()
+
+        noncontig_scales = torch.empty((tokens, hidden // 32 * 2), dtype=torch.uint8)[
+            :, ::2
+        ]
+        assert not noncontig_scales.is_contiguous()
+        for bad_call in (
+            lambda: ar_runner(
+                16,
+                32,
+                *_make_cpu_call_args(tokens, hidden),
+                shard_packs=tokens * (hidden // 8),
+                a_values=a_values,
+                a_scales=noncontig_scales,
+                a_scales_mma=valid_mma,
+            ),
+            lambda: posty_runner(
+                *_make_cpu_call_args(tokens, hidden),
+                a_values=a_values,
+                a_scales=noncontig_scales,
+                a_scales_mma=valid_mma,
+            ),
+        ):
+            with pytest.raises(ValueError, match="a_scales must be contiguous"):
+                bad_call()
+
+        m_tiles = (tokens + 127) // 128
+        k_tiles = (hidden // 32 + 3) // 4
+        mma_6d_view = valid_mma.view(1, m_tiles, k_tiles, 32, 4, 4).permute(
+            3, 4, 1, 5, 2, 0
+        )
+        assert not mma_6d_view.is_contiguous()
+        captured_ptrs.clear()
+        ar_dense_only(
+            16,
+            32,
+            *_make_cpu_call_args(tokens, hidden),
+            shard_packs=tokens * (hidden // 8),
+            a_values=a_values,
+            a_scales=noncontig_scales,
+            a_scales_mma=mma_6d_view,
+        )
+        posty_dense_only(
+            *_make_cpu_call_args(tokens, hidden),
+            a_values=a_values,
+            a_scales=noncontig_scales,
+            a_scales_mma=mma_6d_view,
+        )
+        assert len(captured_ptrs) == 2
+        assert int(captured_ptrs[0][1]._pointer) == int(mma_6d_view.data_ptr())
+        assert int(captured_ptrs[1][1]._pointer) == int(mma_6d_view.data_ptr())
     finally:
         compile_cluster_allreduce_post_y_norm.cache_clear()
         compile_cluster_post_y_norm.cache_clear()
@@ -1196,20 +1270,19 @@ def test_mxfp8_scale_buffer_4byte_alignment_and_shared_mtail_helper_cpu(monkeypa
 
 def test_safe_cluster_allreduce_size_clamp():
     """Verify rank-uniform cluster-size capping is SM-independent and validates co-residency."""
-    # M >= 3 deterministically caps to cs=1 regardless of local SM count (188, 176, 170, 120, or None).
+    # M >= 5 deterministically caps to cs=1 regardless of local SM count (188, 176, 170, 120, or None).
     for sms in (256, 188, 176, 170, 120, None):
         assert _safe_cluster_allreduce_size(48, 4, sms) == 1
         assert _safe_cluster_allreduce_size(32, 4, sms) == 1
         assert _safe_cluster_allreduce_size(16, 8, sms) == 1
         assert _safe_cluster_allreduce_size(32, 8, sms) == 1
-        assert _safe_cluster_allreduce_size(4, 8, sms) == 1
-        assert _safe_cluster_allreduce_size(3, 4, sms) == 1
-    # M <= 2 deterministically caps cs=8 -> cs=4 and preserves legal cs <= 4 across all SM counts >= 8.
+        assert _safe_cluster_allreduce_size(5, 4, sms) == 1
+    # M <= 4 deterministically caps cs=8 -> cs=4 and preserves legal cs <= 4 across all SM counts >= 16.
     for sms in (188, 120, 48, None):
-        assert _safe_cluster_allreduce_size(2, 8, sms) == 4
-        assert _safe_cluster_allreduce_size(2, 4, sms) == 4
-        assert _safe_cluster_allreduce_size(2, 2, sms) == 2
-        assert _safe_cluster_allreduce_size(3, 2, sms) == 1
+        assert _safe_cluster_allreduce_size(4, 8, sms) == 4
+        assert _safe_cluster_allreduce_size(4, 4, sms) == 4
+        assert _safe_cluster_allreduce_size(4, 2, sms) == 2
+        assert _safe_cluster_allreduce_size(5, 2, sms) == 1
         assert _safe_cluster_allreduce_size(1, 8, sms) == 4
         assert _safe_cluster_allreduce_size(1, 1, sms) == 1
 
@@ -1220,7 +1293,7 @@ def test_safe_cluster_allreduce_size_clamp():
     with pytest.raises(ValueError, match="<= available SM count"):
         _safe_cluster_allreduce_size(192, 4, 120)
     with pytest.raises(ValueError, match="<= available SM count"):
-        _safe_cluster_allreduce_size(2, 4, 6)
+        _safe_cluster_allreduce_size(4, 4, 12)
     with pytest.raises(ValueError, match="cluster_size must be >= 1"):
         _safe_cluster_allreduce_size(4, 0, 188)
     for bad_cs in (3, 5, 10, 16):
@@ -1311,7 +1384,7 @@ def test_compile_cluster_allreduce_post_y_norm_clamps_oversubscribed_caller(
             "stub:1:rsag",
         }
 
-        # Same cached runner keeps cs=4 for M<=2 and deterministically caps M>=3 to cs=1
+        # Same cached runner keeps cs=4 for M<=4 and deterministically caps M>=5 to cs=1
         # identically across all ranks regardless of local SM count.
         runner(16, 32, *_make_cpu_call_args(2), shard_packs=2 * 640)
         runner(16, 32, *_make_cpu_call_args(4), shard_packs=4 * 640)
@@ -1319,7 +1392,7 @@ def test_compile_cluster_allreduce_post_y_norm_clamps_oversubscribed_caller(
         runner(16, 32, *_make_cpu_call_args(48), shard_packs=48 * 640)
         assert dispatched == [
             (4, "rsag", 2),
-            (1, "rsag", 4),
+            (4, "rsag", 4),
             (1, "rsag", 32),
             (1, "rsag", 48),
         ]
@@ -1546,9 +1619,9 @@ def test_compile_cluster_allreduce_post_y_norm_clamps_oversubscribed_caller(
         )
         assert compiled_specs == [(2, "oneshot"), (2, "rsag"), (1, "rsag")]
         runner_c2(16, 32, *_make_cpu_call_args(1), shard_packs=640)
-        runner_c2(16, 32, *_make_cpu_call_args(2), shard_packs=2 * 640)
-        runner_c2(16, 32, *_make_cpu_call_args(3), shard_packs=3 * 640)
-        assert dispatched == [(2, "oneshot", 1), (2, "rsag", 2), (1, "rsag", 3)]
+        runner_c2(16, 32, *_make_cpu_call_args(4), shard_packs=4 * 640)
+        runner_c2(16, 32, *_make_cpu_call_args(5), shard_packs=5 * 640)
+        assert dispatched == [(2, "oneshot", 1), (2, "rsag", 4), (1, "rsag", 5)]
 
         # Illegal non-portable cluster_size=16 fails closed at compile time.
         with pytest.raises(ValueError, match="is not legal"):
@@ -1639,8 +1712,8 @@ def test_compile_cluster_allreduce_post_y_norm_no_unreachable_cs8(monkeypatch):
         assert dispatched == [
             (4, "oneshot", 1),
             (4, "rsag", 2),
-            (1, "rsag", 3),
-            (1, "rsag", 4),
+            (4, "rsag", 3),
+            (4, "rsag", 4),
             (1, "rsag", 5),
             (1, "rsag", 48),
             (1, "rsag", 128),
@@ -3213,11 +3286,19 @@ def test_cluster_allreduce_post_y_norm_pdl_launch_dependents_guard_cpu() -> None
                         f"release_dependents=True, early={early_release_dependents}, got {fired}"
                     )
 
+    assert _split_lagged_mod._CLUSTER_AR_POST_Y_NORM_SPEC_VERSION >= 10
     compile_src = inspect.getsource(compile_cluster_allreduce_post_y_norm)
     match = re.search(
-        r'"norm\.mhc\.cluster_allreduce_post_y_norm",\s*(\d+),', compile_src
+        r'"norm\.mhc\.cluster_allreduce_post_y_norm",\s*(?:(\d+)|(_CLUSTER_AR_POST_Y_NORM_SPEC_VERSION))\s*,',
+        compile_src,
     )
-    assert match is not None and int(match.group(1)) >= 10
+    assert match is not None
+    spec_ver = (
+        int(match.group(1))
+        if match.group(1) is not None
+        else int(_split_lagged_mod._CLUSTER_AR_POST_Y_NORM_SPEC_VERSION)
+    )
+    assert spec_ver >= 10
 
 
 @pytest.mark.parametrize("hidden", [4096, 5120, 7168])
