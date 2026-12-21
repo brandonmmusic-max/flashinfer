@@ -312,36 +312,60 @@ def test_sm121_noncompact_w4a8_mx_csf_boundaries() -> None:
             **kw,
         )
 
-    # Dynamic M16 and M32 inline for M >= 8 through dynamic_tile_m rows/expert.
+    # Dynamic M16 and M32 inline for 8 <= M < 1024 through dynamic_tile_m rows/expert;
+    # at M >= 1024, SM121 W4A8-MX promotes eligible prefill to M128 with full inline CSF
+    # through 128 rows/expert, and enables phase-2 inline CSF at M >= 3072 above one tile/expert.
     for e, h, inter, k, m, expected_tile in (
         (64, 2048, 512, 8, 8, 16),
         (64, 2048, 512, 8, 256, 32),
         (256, 2048, 512, 8, 16, 16),
-        (256, 2048, 512, 8, 1024, 32),
         (512, 2560, 640, 10, 64, 16),
         (256, 6144, 1024, 8, 8, 16),
         (256, 6144, 1024, 8, 512, 32),
+        (512, 2048, 512, 1, 3072, 16),
+        (256, 7168, 1024, 2, 3072, 32),
     ):
         q = w4a8_q(e, h, inter, k, m)
         cfg = _assert_contract_fast(q, SM121)
         assert cfg.backend == "dynamic"
         assert cfg.dynamic_tile_m == expected_tile
         assert cfg.csf_inline_scales is True
+        assert cfg.csf_inline_phase2 is False
 
-    # Singleton off + unpruned default search on representative M16 and M32 boundaries.
-    for m in (16, 1024):
+    # Singleton off + unpruned default search on representative M16, M32, and M128 boundaries.
+    for m in (16, 512, 1024):
         q = w4a8_q(256, 2048, 512, 8, m)
         cfg = _assert_reachable_and_off_singleton(q, SM121)
         choices = [c for _, c in TUNING.choices(q, SM121)]
         assert replace(cfg, csf_inline_scales=False) in choices
 
-    # Excluded boundaries stay expanded: M < 8, M128 prefill, prequantized_input, relu2.
+    # M >= 1024 non-compact M128 enables full inline CSF through 128 rows/expert
+    # across BF16 and prequantized MXFP8 inputs.
+    for prequant in (False, True):
+        for m in (1024, 2048, 4096):
+            cfg_m128 = _assert_reachable_and_off_singleton(
+                w4a8_q(256, 2048, 512, 8, m, prequantized_input=prequant), SM121
+            )
+            assert cfg_m128.dynamic_tile_m == 128
+            assert cfg_m128.csf_inline_scales is True
+            assert cfg_m128.csf_inline_phase2 is False
+
+    # Above 128 rows/expert: M < 3072 stays expanded; M >= 3072 enables phase-2 inline CSF.
+    cfg_over_m2048 = _assert_contract_fast(w4a8_q(64, 4096, 512, 8, 2048), SM121)
+    assert cfg_over_m2048.dynamic_tile_m == 128
+    assert cfg_over_m2048.csf_inline_scales is False
+    assert cfg_over_m2048.csf_inline_phase2 is False
+
+    cfg_over_m3072 = _assert_reachable_and_off_singleton(
+        w4a8_q(64, 4096, 512, 8, 3072), SM121
+    )
+    assert cfg_over_m3072.dynamic_tile_m == 128
+    assert cfg_over_m3072.csf_inline_scales is False
+    assert cfg_over_m3072.csf_inline_phase2 is True
+
+    # Excluded boundaries stay expanded: M < 8, prequantized M16/M32, relu2.
     assert (
         _assert_contract_fast(w4a8_q(256, 6144, 1024, 8, 4), SM121).csf_inline_scales
-        is False
-    )
-    assert (
-        _assert_contract_fast(w4a8_q(256, 2048, 512, 8, 2048), SM121).csf_inline_scales
         is False
     )
     assert (
@@ -671,6 +695,8 @@ def _run_sm121_default_vs_expanded_graph_parity(
     invocation: dict[str, object] | None = None,
     expected_tile_m: int | None = None,
     expected_decode_tc: bool = False,
+    expected_inline: bool = True,
+    expected_phase2: bool = False,
     expect_a4_prefill: bool = False,
     expected_a4_block_m: int | None = None,
     atol: float = 1e-2,
@@ -686,7 +712,8 @@ def _run_sm121_default_vs_expanded_graph_parity(
     )
     dev_id = detect_device(device).identity
     def_cfg = _default_config(p_def.query, dev_id)
-    assert def_cfg.csf_inline_scales is True
+    assert def_cfg.csf_inline_scales is expected_inline
+    assert def_cfg.csf_inline_phase2 is expected_phase2
     if expected_tile_m is not None:
         assert def_cfg.dynamic_tile_m == expected_tile_m
     if expected_decode_tc:
@@ -697,7 +724,7 @@ def _run_sm121_default_vs_expanded_graph_parity(
         experts=experts,
         capacity=cap,
         invocation=inv,
-        override=replace(def_cfg, csf_inline_scales=False),
+        override=replace(def_cfg, csf_inline_scales=False, csf_inline_phase2=False),
         scale_expansion=exp,
     )
 
@@ -740,8 +767,10 @@ def _run_sm121_default_vs_expanded_graph_parity(
             )
         )
         sess.freeze()
-        assert p_def.prepared.selection.config.csf_inline_scales is True
+        assert p_def.prepared.selection.config.csf_inline_scales is expected_inline
+        assert p_def.prepared.selection.config.csf_inline_phase2 is expected_phase2
         assert p_ref.prepared.selection.config.csf_inline_scales is False
+        assert p_ref.prepared.selection.config.csf_inline_phase2 is False
 
         sc_def = tuple(
             torch.empty(s.shape, dtype=s.dtype, device=device)
@@ -839,6 +868,9 @@ def _run_sm121_default_vs_expanded_graph_parity(
         "nvfp4_decode_tc",
         "nvfp4_dynamic_m32_promoted",
         "w4a8_mx_noncompact",
+        "w4a8_mx_compact_n64_m128_inline",
+        "w4a8_mx_noncompact_m128_inline",
+        "w4a8_mx_noncompact_m128_phase2",
         "w4a16_a4_prefill",
         "w4a16_a4_prefill_bm128",
         "w4a16_nvfp4_standard",
@@ -851,6 +883,7 @@ def test_sm121_csf_inline_defaults_cuda_graph_parity(case: str) -> None:
         pytest.skip("SM121 default-path verification requires an SM121 GPU")
 
     gen = torch.Generator(device=device).manual_seed(42)
+    expected_inline, expected_phase2 = True, False
 
     if case == "nvfp4_decode_tc":
         e, h, inter, topk, m = 16, 6144, 1024, 4, 8
@@ -864,6 +897,25 @@ def test_sm121_csf_inline_defaults_cuda_graph_parity(case: str) -> None:
         e, h, inter, topk, m = 16, 1024, 256, 4, 32  # r/e = 8 -> M16 + inline
         mode, fmt, act, inv = "a8", "fp4_e8m0_k32", "silu", {}
         expected_tile_m, expected_decode_tc = 16, False
+    elif case == "w4a8_mx_compact_n64_m128_inline":
+        e, h, inter, topk, m = 16, 1024, 320, 2, 1024  # r/e = 128 -> M128 + inline
+        mode, fmt, act, inv = "a8", "fp4_e8m0_k32", "silu", {}
+        expected_tile_m, expected_decode_tc = 128, False
+    elif case == "w4a8_mx_noncompact_m128_inline":
+        e, h, inter, topk, m = 16, 1024, 256, 2, 1024  # r/e = 128 -> M128 + inline
+        mode, fmt, act, inv = "a8", "fp4_e8m0_k32", "silu", {}
+        expected_tile_m, expected_decode_tc = 128, False
+    elif case == "w4a8_mx_noncompact_m128_phase2":
+        e, h, inter, topk, m = (
+            16,
+            1024,
+            256,
+            4,
+            3072,
+        )  # r/e = 768 > 128 -> M128 + phase2
+        mode, fmt, act, inv = "a8", "fp4_e8m0_k32", "silu", {}
+        expected_tile_m, expected_decode_tc = 128, False
+        expected_inline, expected_phase2 = False, True
     elif case == "w4a16_a4_prefill":
         e, h, inter, topk, m = (
             16,
@@ -950,12 +1002,8 @@ def test_sm121_csf_inline_defaults_cuda_graph_parity(case: str) -> None:
             assert experts._impl.a4_prefill_scales is True
         atol, rtol = 2e-2, 2e-2
     else:
-        buf13 = torch.empty(
-            (e, 2 * inter, ((h // 32 + 3) // 4) * 4), dtype=torch.uint8, device=device
-        )
-        buf2 = torch.empty(
-            (e, h, ((inter // 32 + 3) // 4) * 4), dtype=torch.uint8, device=device
-        )
+        buf13 = torch.empty((e, 2 * inter, h // 32), dtype=torch.uint8, device=device)
+        buf2 = torch.empty((e, h, inter // 32), dtype=torch.uint8, device=device)
         c13 = _make_mxfp4_csf_planes(e, 2 * inter, h // 32, seed=21)
         c2 = _make_mxfp4_csf_planes(e, h, inter // 32, seed=22)
         wplan = moe.plan_weights(
@@ -998,6 +1046,8 @@ def test_sm121_csf_inline_defaults_cuda_graph_parity(case: str) -> None:
         invocation=inv,
         expected_tile_m=expected_tile_m,
         expected_decode_tc=expected_decode_tc,
+        expected_inline=expected_inline,
+        expected_phase2=expected_phase2,
         expect_a4_prefill=case.startswith("w4a16_a4_prefill"),
         expected_a4_block_m=expected_a4_block_m,
         atol=atol,

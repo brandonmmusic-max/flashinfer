@@ -197,6 +197,11 @@ TUNING_COMPONENTS = (
         variant="default",
     ),
     KernelTuningRegistration(
+        op_qualname="gemm.bf12_csr_gemv",
+        contract_ref="b12x.gemm.bf12_csr_gemv._tuning:TUNING",
+        variant="default",
+    ),
+    KernelTuningRegistration(
         op_qualname="gemm.bf16_gemv",
         contract_ref="b12x.gemm.bf16_gemv._tuning:TUNING",
         variant="default",
@@ -281,6 +286,11 @@ TUNING_COMPONENTS = (
         op_qualname="moe.fused_moe",
         contract_ref="b12x.moe.fused_moe._tuning:NVFP4_DECODE_TC_DIRECT_POOL_TUNING",
         variant="nvfp4_decode_tc_direct_pool",
+    ),
+    KernelTuningRegistration(
+        op_qualname="moe.fused_moe",
+        contract_ref="b12x.moe.fused_moe._tuning:W4A8_TINY_DECODE_DIRECT_POOL_TUNING",
+        variant="w4a8_tiny_decode_direct_pool",
     ),
     KernelTuningRegistration(
         op_qualname="moe.fused_moe",

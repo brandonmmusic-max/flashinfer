@@ -191,7 +191,8 @@ def test_48sm_compact_grid_ladder_and_sm121_defaults():
         == 2
     )
 
-    # 34-SM SM120 GPU keeps its uncapped default valid and restricts capped M<=8 micro grids to {17, 34}.
+    # 34-SM SM120 GPU keeps its uncapped default valid and retains wave-aligned
+    # SM-relative M<=8 micro grids ({17, 25, 34}).
     q8 = _query(8, effort="default")
     cfg_2000 = TUNING.default_config(q8, RTX2000)
     plan_2000 = TUNING.eligible_plan(q8, RTX2000)
@@ -200,7 +201,7 @@ def test_48sm_compact_grid_ladder_and_sm121_defaults():
     capped_2000 = {
         c.max_active_clusters for c in micro_2000 if c.max_active_clusters is not None
     }
-    assert capped_2000 == {17, 34}
+    assert capped_2000 == {17, 25, 34}
 
     # Large-SM SM120 (188 SMs) and SM103 (160 SMs) remain untouched.
     for dev in (RTX, B300):

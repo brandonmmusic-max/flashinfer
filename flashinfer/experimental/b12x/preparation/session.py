@@ -23,7 +23,7 @@ import time
 import uuid
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
-from functools import cached_property, lru_cache
+from functools import cached_property, lru_cache, partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -61,6 +61,7 @@ from ._ledger import RaceLedger
 from ._race_cache import RaceCache, RaceCheckpoint
 from ._timing import PreparationTiming
 from .device import DetectedDevice, detect_device
+from .tuning import _scoring_physical_sm_count_scope
 from .types import (
     CandidateResourceIneligibleError,
     CollectiveRequirement,
@@ -117,6 +118,7 @@ class _Obligation:
     jobs: dict = field(default_factory=dict)
     compile_assignments: dict = field(default_factory=dict)
     cache_pending: bool = False
+    cache_overwrite: bool = True
     collective_calibration: _CollectiveCalibration | None = None
     collective_record: _CollectiveCalibrationRecord | None = None
     ready: bool = False
@@ -656,6 +658,37 @@ def _is_integrated_device(device: DetectedDevice) -> bool:
         return bool(torch.cuda.get_device_properties(device.ordinal).is_integrated)
     except Exception:
         return False
+
+
+def _distributed_rank_info(session) -> tuple[int, int]:
+    """Return ``(rank, world_size)`` for unsharded shared-cache coordination."""
+    try:
+        import torch.distributed as dist
+
+        if dist.is_available() and dist.is_initialized():
+            world = int(dist.get_world_size())
+            if world > 1:
+                return int(dist.get_rank()), world
+    except Exception:
+        pass
+    for rank_var, world_var in (
+        ("RANK", "WORLD_SIZE"),
+        ("LOCAL_RANK", "LOCAL_WORLD_SIZE"),
+    ):
+        raw_world = os.environ.get(world_var)
+        raw_rank = os.environ.get(rank_var)
+        if raw_world is None or raw_rank is None:
+            continue
+        try:
+            world = int(raw_world)
+            rank = int(raw_rank)
+        except ValueError:
+            continue
+        if world > 1 and 0 <= rank < world:
+            return rank, world
+    if session._tuning_rank > 0:
+        return session._tuning_rank, session._tuning_rank + 1
+    return 0, 1
 
 
 def _local_co_tenants() -> int:
@@ -1824,6 +1857,12 @@ class PreparationJob:
                 }
             )
         contract = request.plan.contract
+        selected_configs = getattr(self, "_selected_configs", ())
+        pin = (
+            request.plan.override
+            if request.plan in selected_configs
+            else configuration.pinned
+        )
         identity = {
             "component": contract.component_id,
             "query_schema": contract.query_schema_version,
@@ -1833,9 +1872,7 @@ class PreparationJob:
             "candidate_contract_fingerprint": contract.source_fingerprint,
             "query": configuration.encoded_query.to_dict(),
             "invocation": request.plan.invocation.to_dict(),
-            "pin": None
-            if configuration.pinned is None
-            else contract.config_payload(configuration.pinned).to_dict(),
+            "pin": None if pin is None else contract.config_payload(pin).to_dict(),
             "dependencies": dependencies,
             "candidate_programs": obligation.candidate_program_identity,
             "measurement": {
@@ -1846,6 +1883,61 @@ class PreparationJob:
             },
         }
         return digest(identity)
+
+    def _score_candidate(self, obligation, config, latency_us: float) -> float:
+        scorer = obligation.request.plan.contract.candidate_score_us
+        if scorer is None:
+            return float(latency_us)
+        with _scoring_physical_sm_count_scope(self.session.device.physical_sm_count):
+            raw = scorer(
+                obligation.configuration.query,
+                obligation.configuration.device,
+                config,
+                float(latency_us),
+            )
+        if isinstance(raw, bool):
+            raise ValueError(
+                "candidate_score_us must return a finite nonnegative float"
+            )
+        scored = float(raw)
+        if not math.isfinite(scored) or scored < 0:
+            raise ValueError(
+                "candidate_score_us must return a finite nonnegative float"
+            )
+        return scored
+
+    def _score_fns(self, obligation, trials):
+        if obligation.request.plan.contract.candidate_score_us is None:
+            return None
+        return tuple(
+            partial(self._score_candidate, obligation, trial.config) for trial in trials
+        )
+
+    def _resolve_selected_assignment(self, plan, configuration, target_config):
+        """Recover the tuning-space assignment lowering to ``target_config``."""
+        if (
+            configuration.space is None
+            or configuration.space.autotune_effort is AutotuneEffort.OFF
+        ):
+            return None
+        target_payload = plan.contract.config_payload(target_config)
+        effort = configuration.space.autotune_effort
+        enum_key = (
+            _declaration_key(plan),
+            self.session.device.identity,
+            effort,
+        )
+        enumerated = self.session._enumeration_cache.get(enum_key)
+        if enumerated is not None:
+            candidates, _, _ = enumerated
+            for assignment, config in candidates:
+                if plan.contract.config_payload(config) == target_payload:
+                    return assignment
+            return None
+        for assignment, config in plan.contract.iterate(configuration):
+            if plan.contract.config_payload(config) == target_payload:
+                return assignment
+        return None
 
     def _selection(self, obligation, config, source, assignment=None):
         if self.session._scratch_limit is not None:
@@ -1997,12 +2089,60 @@ class PreparationJob:
                 obligation.selection = self._selection(
                     obligation, configuration.pinned, "override"
                 )
-                if prepared is not None and plan.contract.config_payload(
+                same_payload = prepared is not None and plan.contract.config_payload(
                     prepared.selection.config
-                ) == plan.contract.config_payload(obligation.selection.config):
+                ) == plan.contract.config_payload(obligation.selection.config)
+                if same_payload:
                     self._validate_retained_scratch(obligation, prepared)
                     obligation.selection = prepared.selection
                     obligation.ready = True
+                if (
+                    self.autotune
+                    and not self._warmup_only
+                    and not self.session.cache_only
+                    and request.collective is None
+                    and prepared is not None
+                    and prepared.cache_candidate_program_identity is not None
+                    and configuration.space is not None
+                    and configuration.space.autotune_effort is not AutotuneEffort.OFF
+                    and (
+                        self.session._cache is not None
+                        or self.session.device.ordinal is not None
+                    )
+                ):
+                    if same_payload:
+                        if prepared.selection.assignment is not None:
+                            obligation.candidate_program_identity = (
+                                prepared.cache_candidate_program_identity
+                            )
+                            obligation.coverage = (
+                                {}
+                                if prepared.cache_coverage is None
+                                else prepared.cache_coverage.to_dict()
+                            )
+                            obligation.cache_pending = True
+                            obligation.cache_overwrite = True
+                    else:
+                        assignment = self._resolve_selected_assignment(
+                            plan, configuration, configuration.pinned
+                        )
+                        if assignment is not None:
+                            obligation.selection = self._selection(
+                                obligation,
+                                configuration.pinned,
+                                "override",
+                                assignment,
+                            )
+                            obligation.candidate_program_identity = (
+                                prepared.cache_candidate_program_identity
+                            )
+                            obligation.coverage = (
+                                {}
+                                if prepared.cache_coverage is None
+                                else prepared.cache_coverage.to_dict()
+                            )
+                            obligation.cache_pending = True
+                            obligation.cache_overwrite = True
             elif prepared is not None and (
                 not self.autotune
                 or self._locally_stopped
@@ -2298,6 +2438,82 @@ class PreparationJob:
             dict(obligation.programs),
         )
 
+    def _dependency_configs(self, request, selections):
+        return tuple(
+            (
+                selections[name][0].component_id,
+                selections[name][0].query,
+                selections[name][1].config_payload(selections[name][0].config),
+            )
+            for name in request.dependencies
+            if name in selections
+        )
+
+    def _populate_candidates_for_discovery(self, obligation):
+        """Populate candidate space for metadata-only discovery after dependency changes."""
+        if obligation.candidates:
+            return True
+        plan = obligation.request.plan
+        configuration = obligation.configuration
+        if (
+            configuration.space is None
+            or configuration.space.autotune_effort is AutotuneEffort.OFF
+        ):
+            return False
+        effort = configuration.space.autotune_effort
+        enum_key = (
+            _declaration_key(plan),
+            self.session.device.identity,
+            effort,
+        )
+        enumerated = self.session._enumeration_cache.get(enum_key)
+        if enumerated is not None:
+            candidates, _, payloads = enumerated
+            obligation.candidates.extend(candidates)
+            obligation.payloads.update(payloads)
+            complete = True
+        else:
+            iterator = plan.contract.iterate(configuration)
+            while not iterator.done:
+                if self._warmup_only:
+                    return False
+                try:
+                    candidate = iterator.step()
+                except StopIteration:
+                    break
+                if candidate is not None:
+                    obligation.candidates.append(candidate)
+                if iterator.cartesian_count % 256 == 0:
+                    yield "metadata"
+            complete = iterator.done
+            obligation.payloads.update(iterator.payloads)
+            if complete:
+                coverage = {
+                    "cartesian_count": iterator.cartesian_count,
+                    "legal_count": iterator.legal_count,
+                    "effective_count": iterator.effective_count,
+                    "measured_count": 0,
+                }
+                self.session._enumeration_cache[enum_key] = (
+                    tuple(obligation.candidates),
+                    dict(coverage),
+                    dict(iterator.payloads),
+                )
+        if not complete:
+            return False
+        if self.session._scratch_limit is not None:
+            eligible = []
+            for candidate in obligation.candidates:
+                try:
+                    self.session._candidate_memory(
+                        obligation.memory_requests, candidate[1]
+                    )
+                except CandidateResourceIneligibleError:
+                    continue
+                eligible.append(candidate)
+            obligation.candidates = eligible
+        return bool(obligation.candidates)
+
     def _candidate_catalog_key(self, obligation):
         declaration = _declaration_key(obligation.request.plan)
         space = obligation.configuration.space
@@ -2306,17 +2522,7 @@ class PreparationJob:
             if space is not None
             else self.session._autotune_effort
         )
-        dep_configs = tuple(
-            (
-                self._selections[name][0].component_id,
-                self._selections[name][0].query,
-                self._selections[name][1].config_payload(
-                    self._selections[name][0].config
-                ),
-            )
-            for name in obligation.request.dependencies
-            if name in self._selections
-        )
+        dep_configs = self._dependency_configs(obligation.request, self._selections)
         base = (declaration, self.session.device.identity, effort, dep_configs)
         if self.session._scratch_limit is None:
             return base
@@ -2436,18 +2642,21 @@ class PreparationJob:
         ]
 
     def _checkpoint_key(self, obligation, rank_index, rank_count):
-        return digest(
-            {
-                "race": obligation.key,
-                "shard_index": rank_index,
-                "shard_count": rank_count,
-                "rounds": rounds_for_race(
-                    self.session.rounds,
-                    collective=obligation.request.collective is not None,
-                ),
-                "samples": self.session.samples,
-            }
-        )
+        payload = {
+            "race": obligation.key,
+            "shard_index": rank_index,
+            "shard_count": rank_count,
+            "rounds": rounds_for_race(
+                self.session.rounds,
+                collective=obligation.request.collective is not None,
+            ),
+            "samples": self.session.samples,
+        }
+        if rank_count == 1:
+            dist_rank, dist_world = _distributed_rank_info(self.session)
+            if dist_world > 1:
+                payload["process_rank"] = dist_rank
+        return digest(payload)
 
     def _submit_candidate_compiles(self, obligation):
         """Queue this shard's unmeasured candidates and a restored champion."""
@@ -2962,6 +3171,7 @@ class PreparationJob:
         adaptive_repeats=True,
         adaptive_collective_pair=False,
         repetitions=1,
+        score_fns=None,
     ):
         from ._measurement import _l2_flush_fn, prepare_race_steps, measure_race_steps
 
@@ -2997,6 +3207,7 @@ class PreparationJob:
             if race is None:
                 return None
             self._phase = "autotuning"
+            extra_measure_kwargs = {} if score_fns is None else {"score_fns": score_fns}
             measuring = measure_race_steps(
                 race,
                 device_ordinal=self.session.device.ordinal,
@@ -3015,6 +3226,7 @@ class PreparationJob:
                 sample_exchange=sample_exchange,
                 launch_exchange=launch_exchange,
                 sample_observer=sample_observer,
+                **extra_measure_kwargs,
             )
             response = None
             while sample_exchange is not None or not self.session._stop.is_set():
@@ -3346,15 +3558,22 @@ class PreparationJob:
                     trials,
                     champion=champion is not None,
                     sample_observer=ledger.observer(trials),
+                    score_fns=self._score_fns(obligation, trials),
                 )
                 if measurement is None:
                     return None
-                # Global enumeration order breaks exact timing ties without
+                # Global enumeration order breaks exact scored timing ties without
                 # adding a second policy to the distributed selection.
+                scored_latencies = tuple(
+                    self._score_candidate(obligation, trial.config, latency)
+                    for trial, latency in zip(
+                        trials, measurement.latencies_us, strict=True
+                    )
+                )
                 best = min(
                     range(len(trials)),
                     key=lambda position: (
-                        measurement.latencies_us[position],
+                        scored_latencies[position],
                         trials[position].index,
                     ),
                 )
@@ -3425,7 +3644,10 @@ class PreparationJob:
                     "cooperative launch limits"
                 )
             assignment, config = obligation.candidates[best_index]
-            candidate_index, latency_us = best_index, measurements[best_index]
+            candidate_index = best_index
+            latency_us = self._score_candidate(
+                obligation, config, measurements[best_index]
+            )
             if rank_count > 1:
                 completed = True
                 return TuningRequirement(
@@ -3445,6 +3667,8 @@ class PreparationJob:
                 )
             selection = self._selection(obligation, config, "tuned", assignment)
             obligation.cache_pending = rejected_count == 0
+            dist_rank, dist_world = _distributed_rank_info(self.session)
+            obligation.cache_overwrite = dist_world <= 1 or dist_rank == 0
             completed = True
             return selection
         finally:
@@ -3463,6 +3687,11 @@ class PreparationJob:
         retained,
         programs,
         variants=None,
+        *,
+        cache_candidate_program_identity=None,
+        cache_coverage=None,
+        cache_programs=frozenset(),
+        cache_dependency_configs=(),
     ):
         plan = request.plan
         prepared = _Prepared(
@@ -3474,6 +3703,10 @@ class PreparationJob:
             closers=() if call is None or call.close is None else (call.close,),
             device=self.session.device,
             variants=variants,
+            cache_candidate_program_identity=cache_candidate_program_identity,
+            cache_coverage=cache_coverage,
+            cache_programs=frozenset(cache_programs),
+            cache_dependency_configs=tuple(cache_dependency_configs),
         )
         prepared.users.append(plan)
         previous = plan._prepared
@@ -3541,8 +3774,48 @@ class PreparationJob:
 
         validate_scratch(selection)
         self._active_request = request
+        deps_programs_changed = False
+        if (
+            obligation.cache_pending
+            and not self._warmup_only
+            and not self.session.cache_only
+            and obligation.key is None
+            and obligation.candidate_program_identity is not None
+            and request.dependencies
+            and plan.prepared is not None
+            and self._dependency_configs(request, selections)
+            != plan.prepared.cache_dependency_configs
+        ):
+            # Upstream dependency configs changed since this plan's discovery
+            # identity was recorded; re-run metadata-only candidate discovery
+            # against the installed post-consensus dependency state so the
+            # cache key and compiled program closure match fresh reloads.
+            obligation.candidate_program_identity = None
+            obligation.discovery = None
+            obligation.compiled.clear()
+            obligation.jobs.clear()
+            obligation.programs.clear()
+            populated = yield from self._populate_candidates_for_discovery(obligation)
+            if populated and not self._warmup_only:
+                yield from self._describe_candidates(obligation)
+            if (
+                obligation.ready
+                and not self._warmup_only
+                and obligation.candidate_program_identity is not None
+            ):
+                selected_payload = self._payload(obligation, selection.config)
+                if selected_payload in obligation.programs:
+                    refreshed_own_programs = obligation.programs[selected_payload]
+                else:
+                    refreshed_own_programs = yield from self._describe_programs(
+                        obligation, selection.config
+                    )
+                if refreshed_own_programs != plan.prepared.cache_programs:
+                    deps_programs_changed = True
+                    obligation.ready = False
         if obligation.ready:
             programs = plan.prepared.programs
+            own_programs = plan.prepared.cache_programs
         else:
             programs = frozenset()
             if not self._warmup_only:
@@ -3557,17 +3830,47 @@ class PreparationJob:
                 obligation.coverage = {}
                 programs = frozenset()
                 self._direct_compilation()
-            if obligation.cache_pending:
-                with self._timing.span("cache_save"):
-                    cache = self.session._selection_cache()
-                    cache.deferred = True
-                    cache.save(
-                        obligation.key,
-                        assignment=selection.assignment,
-                        config=plan.contract.config_payload(selection.config),
-                        coverage=obligation.coverage,
-                        programs=programs,
-                    )
+            own_programs = programs
+        if (
+            obligation.cache_pending
+            and not self._warmup_only
+            and not self.session.cache_only
+            and obligation.key is None
+            and obligation.candidate_program_identity is not None
+        ):
+            obligation.key = self._choice_key(obligation, selections)
+        if (
+            obligation.cache_pending
+            and not self._warmup_only
+            and not self.session.cache_only
+            and obligation.key is not None
+            and selection.assignment is not None
+        ):
+            with self._timing.span("cache_save"):
+                cache = self.session._selection_cache()
+                cache.deferred = True
+                cache.save(
+                    obligation.key,
+                    assignment=selection.assignment,
+                    config=plan.contract.config_payload(selection.config),
+                    coverage=obligation.coverage,
+                    programs=own_programs,
+                    overwrite=obligation.cache_overwrite,
+                )
+        published_cache_candidate_identity = (
+            obligation.candidate_program_identity
+            if not self._warmup_only
+            and not self.session.cache_only
+            and request.collective is None
+            and obligation.key is not None
+            and (obligation.cache_pending or selection.source == "cached")
+            else None
+        )
+        published_cache_coverage = (
+            FrozenMapping(obligation.coverage)
+            if published_cache_candidate_identity is not None
+            else None
+        )
         for item in obligation.requests:
             self._active_request = item
             item_plan = item.plan
@@ -3580,7 +3883,11 @@ class PreparationJob:
             if self._warmup_only:
                 selection = warmup_selection(prepared)
             validate_scratch(selection)
-            if prepared is None or prepared.selection != selection:
+            if (
+                prepared is None
+                or prepared.selection != selection
+                or deps_programs_changed
+            ):
                 alias = _Obligation(item, obligation.configuration, selection=selection)
                 if not self._alias_shared(alias):
                     if item.collective is not None:
@@ -3588,7 +3895,11 @@ class PreparationJob:
                     if self._warmup_only:
                         selection = warmup_selection(prepared)
                         validate_scratch(selection)
-                    if prepared is None or prepared.selection != selection:
+                    if (
+                        prepared is None
+                        or prepared.selection != selection
+                        or deps_programs_changed
+                    ):
                         self._phase = (
                             ("warming heuristics" if self._warmup_only else "priming")
                             if self.session.prime
@@ -3639,11 +3950,30 @@ class PreparationJob:
                             call,
                             retained,
                             expected,
+                            cache_candidate_program_identity=(
+                                published_cache_candidate_identity
+                            ),
+                            cache_coverage=published_cache_coverage,
+                            cache_programs=own_programs,
+                            cache_dependency_configs=(
+                                self._dependency_configs(item, selections)
+                                if published_cache_candidate_identity is not None
+                                else ()
+                            ),
                         )
                         self._temporaries.remove(guard.finish)
                         guard.restore()
                         del call, guard
                         yield "gpu"
+            elif published_cache_candidate_identity is not None:
+                prepared.cache_candidate_program_identity = (
+                    published_cache_candidate_identity
+                )
+                prepared.cache_coverage = published_cache_coverage
+                prepared.cache_programs = frozenset(own_programs)
+                prepared.cache_dependency_configs = self._dependency_configs(
+                    item, selections
+                )
             if obligation.collective_record is not None:
                 item_plan.prepared.collective_tuning = obligation.collective_record
             selection = item_plan.selection
@@ -3696,6 +4026,7 @@ class PreparationJob:
                     len(obligation.candidates) - winner.rejected_count
                 )
                 obligation.cache_pending = winner.rejected_count == 0
+                obligation.cache_overwrite = True
             self._timing.record("request_resume", request=obligation.request.name)
             yield from self._install_obligation(obligation, selections)
         pending.clear()

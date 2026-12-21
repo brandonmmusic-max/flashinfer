@@ -15,6 +15,7 @@ from b12x.preparation.tuning import (
 )
 
 _MHC_L2_SIZE_BYTES = 96 << 20
+_MHC_SM121_L2_SIZE_BYTES = 24 << 20
 _MHC_MULT = 4
 _MIXES = 24
 _DECODE_SPLIT_THREADS = 256
@@ -493,23 +494,57 @@ def _wave_aligned_k_splits(
     return tuple(sorted(found))
 
 
+def mhc_l2_size_bytes(device: DeviceIdentity | object | None = None) -> int:
+    """Return the L2 cache byte threshold for fused mHC streaming ``.cs`` stores.
+
+    SM121 (GB10, 24 MiB L2) uses 24 MiB; SM120, SM103, and unspecified devices
+    keep the 96 MiB threshold.
+    """
+    if device is None:
+        return _MHC_L2_SIZE_BYTES
+    identity = getattr(device, "identity", None)
+    if isinstance(identity, DeviceIdentity):
+        device = identity
+    if isinstance(device, DeviceIdentity):
+        return _MHC_SM121_L2_SIZE_BYTES if _is_sm121(device) else _MHC_L2_SIZE_BYTES
+    capability = getattr(device, "compute_capability", None)
+    if capability is not None:
+        return _MHC_SM121_L2_SIZE_BYTES if capability == (12, 1) else _MHC_L2_SIZE_BYTES
+    from b12x._lib.intrinsics.arch import get_sm_version
+    from b12x._lib.utils.pdl import _normalize_cuda_ordinal
+
+    try:
+        ordinal = _normalize_cuda_ordinal(device)
+    except (RuntimeError, TypeError, ValueError):
+        return _MHC_L2_SIZE_BYTES
+    if ordinal is None:
+        return _MHC_L2_SIZE_BYTES
+    try:
+        sm = get_sm_version(ordinal)
+    except (RuntimeError, TypeError, ValueError):
+        return _MHC_L2_SIZE_BYTES
+    return _MHC_SM121_L2_SIZE_BYTES if sm == 121 else _MHC_L2_SIZE_BYTES
+
+
 def _fused_res_cs_store_candidates(
     query: MhcQuery,
     device: DeviceIdentity | None = None,
 ) -> tuple[int, ...]:
     """Return fused_res_cs_store knob values (-1=auto, 0=off, 1=on).
 
-    At ``residual_bytes > 96 MiB`` (e.g. ``T >= 2560`` at ``H = 5120``),
-    ``-1`` (auto) enables streaming ``.cs`` stores. At ``T >= 1024`` with
-    ``residual_bytes <= 96 MiB`` (e.g. ``T = 1024..2048`` at ``H = 5120``),
-    races both ``(0, 1)`` on non-SM121 devices so autotuning can select ``.cs``
+    On SM121 (24 MiB L2), returns ``(-1,)`` so auto enables streaming ``.cs``
+    stores once ``residual_bytes > 24 MiB``. On non-SM121 devices (96 MiB
+    threshold), ``-1`` (auto) enables ``.cs`` stores once
+    ``residual_bytes > 96 MiB`` (e.g. ``T >= 2560`` at ``H = 5120``), and at
+    ``T >= 1024`` with ``residual_bytes <= 96 MiB`` (e.g. ``T = 1024..2048``
+    at ``H = 5120``), races both ``(0, 1)`` so autotuning can select ``.cs``
     when beneficial while keeping the default off (``0``).
     """
     if _is_sm121(device):
         return (-1,)
     if query.max_tokens >= 1024:
         residual_bytes = int(query.max_tokens) * _MHC_MULT * int(query.hidden_size) * 2
-        if residual_bytes <= _MHC_L2_SIZE_BYTES:
+        if residual_bytes <= mhc_l2_size_bytes(device):
             return (0, 1)
     return (-1,)
 

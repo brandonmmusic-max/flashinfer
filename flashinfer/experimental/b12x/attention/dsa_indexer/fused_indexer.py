@@ -53,6 +53,7 @@ from b12x.attention._shared.fused_indexer_scratch import (
     _FUSED_STATE_ARRIVAL,
     _FUSED_WIDE_RADIX,
     _GLM32_FUSED_MAX_ROWS,
+    _SM121_TOPK512_FUSED_MAX_ROWS,
     _SM121_TOPK2048_FUSED_MAX_ROWS,
     fused_indexer_scratch_capacity,
     fused_indexer_scratch_max_rows,
@@ -996,22 +997,26 @@ def resolve_fused_indexer_path(
 
     Row count, head count, top-k, and width here are all capture-time workspace
     metadata; live seqlen is deliberately absent, so the selected route is stable
-    across vLLM CUDA-graph replays. The general small-decode gate remains six
-    rows. C4's 64-head and 32-head top-k-512 shapes use fused through B16 on
-    SM120 and SM121. Top-k-2048 shapes with 4 or 32 heads use fused through B16
-    on SM120 and through B12 on 48-SM SM121 (where 13..16 rows leave only 3 CTAs
-    per row for fused scanning), using the streamed tiled route beyond. Prefill
-    is selected before this decode-only resolver and remains packed-contiguous.
+    across CUDA-graph replays. The general small-decode gate remains six rows.
+    64-head and 32-head top-k-512 shapes use fused through 16 rows on SM120 and
+    through 6 rows on 48-SM SM121 (where 7..16 rows lose to the streamed tiled
+    route from 4K to 128K live tokens). Top-k-2048 shapes with 4 or 32 heads use
+    fused through 16 rows on SM120 and through 12 rows on 48-SM SM121 (where
+    13..16 rows leave only 3 CTAs per row for fused scanning), using the
+    streamed tiled route beyond. Prefill is selected before this decode-only
+    resolver and remains packed-contiguous.
     """
     if not supports_fused_indexer(topk=topk, num_rows=num_rows, width=width):
         return False
     if int(topk) == 512 and num_heads is not None and int(num_heads) in {32, 64}:
-        # C4 (DSV4 heads=64, GLM-5.3-Flash heads=32): both RTX-class SM120 and
-        # GB10/SM121 use the same fixed-page scorer and top-k specialization.
-        return (
-            compute_capability in {(12, 0), (12, 1)}
-            and int(num_rows) <= _C4_B12X_FUSED_MAX_ROWS
+        if compute_capability not in {(12, 0), (12, 1)}:
+            return False
+        max_rows = (
+            _SM121_TOPK512_FUSED_MAX_ROWS
+            if compute_capability == (12, 1)
+            else _C4_B12X_FUSED_MAX_ROWS
         )
+        return int(num_rows) <= max_rows
     if int(topk) == 2048 and num_heads is not None and int(num_heads) in {4, 32}:
         max_rows = (
             _SM121_TOPK2048_FUSED_MAX_ROWS

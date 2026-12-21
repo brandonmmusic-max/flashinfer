@@ -260,10 +260,10 @@ def test_indexer_common_plan_selects_tiled_for_c4_decode_buckets(rows) -> None:
     assert plan.layout.route == "paged_tiled"
 
 
-@pytest.mark.parametrize("minor,sm_count", [(0, 188), (1, 48)])
-@pytest.mark.parametrize("rows", [1, 2, 4, 8, 16, 32])
+@pytest.mark.parametrize("minor,sm_count,max_fused", [(0, 188, 16), (1, 48, 6)])
+@pytest.mark.parametrize("rows", [1, 2, 4, 6, 7, 8, 16, 32])
 def test_indexer_common_plan_selects_sm12x_c4_decode_routes(
-    monkeypatch, minor, sm_count, rows
+    monkeypatch, minor, sm_count, max_fused, rows
 ) -> None:
     props = type(
         "Props",
@@ -289,7 +289,7 @@ def test_indexer_common_plan_selects_sm12x_c4_decode_routes(
         )
     )
 
-    assert plan.layout.route == ("paged_fused" if rows <= 16 else "paged_tiled")
+    assert plan.layout.route == ("paged_fused" if rows <= max_fused else "paged_tiled")
 
 
 @pytest.mark.parametrize("rows", [1, 2, 4, 8, 16, 32, 64])

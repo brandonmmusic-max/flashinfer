@@ -387,55 +387,35 @@ def test_fused_indexer_route_stops_after_c4_decode_buckets():
     )
 
 
-@pytest.mark.parametrize("compute_capability", [(12, 0), (12, 1)])
-@pytest.mark.parametrize("rows", [1, 2, 4, 8, 16])
-def test_fused_indexer_route_covers_sm12x_c4_decode_buckets(compute_capability, rows):
-    assert resolve_fused_indexer_path(
-        topk=512,
-        num_rows=rows,
-        width=1024 * 64,
-        num_heads=64,
-        compute_capability=compute_capability,
-    )
-
-
-@pytest.mark.parametrize("compute_capability", [(12, 0), (12, 1)])
-@pytest.mark.parametrize("rows", [1, 2, 4, 8, 16])
-def test_fused_indexer_route_covers_glm53_flash_c4_decode_buckets(
-    compute_capability, rows
+@pytest.mark.parametrize("num_heads", [32, 64])
+@pytest.mark.parametrize("compute_capability,max_rows", [((12, 0), 16), ((12, 1), 6)])
+@pytest.mark.parametrize("rows", [1, 2, 4, 6, 7, 8, 12, 16, 17, 32])
+def test_fused_indexer_route_covers_sm12x_c4_decode_buckets(
+    num_heads, compute_capability, max_rows, rows
 ):
     assert resolve_fused_indexer_path(
         topk=512,
         num_rows=rows,
         width=1024 * 64,
-        num_heads=32,
+        num_heads=num_heads,
         compute_capability=compute_capability,
-    )
+    ) == (rows <= max_rows)
 
 
-@pytest.mark.parametrize("compute_capability", [(12, 0), (12, 1)])
-@pytest.mark.parametrize("rows", [17, 32])
-def test_fused_indexer_route_stops_after_sm12x_c4_decode_buckets(
-    compute_capability, rows
+@pytest.mark.parametrize("num_heads", [32, 64])
+@pytest.mark.parametrize(
+    "compute_capability,expected_rows", [((12, 0), 16), ((12, 1), 6)]
+)
+def test_fused_indexer_scratch_rows_cover_sm12x_c4_policy(
+    num_heads, compute_capability, expected_rows
 ):
-    assert not resolve_fused_indexer_path(
-        topk=512,
-        num_rows=rows,
-        width=1024 * 64,
-        num_heads=64,
-        compute_capability=compute_capability,
-    )
-
-
-@pytest.mark.parametrize("compute_capability", [(12, 0), (12, 1)])
-def test_fused_indexer_scratch_rows_cover_sm12x_c4_policy(compute_capability):
     assert (
         fused_indexer_scratch_max_rows(
             topk=512,
-            num_heads=64,
+            num_heads=num_heads,
             compute_capability=compute_capability,
         )
-        == 16
+        == expected_rows
     )
 
 

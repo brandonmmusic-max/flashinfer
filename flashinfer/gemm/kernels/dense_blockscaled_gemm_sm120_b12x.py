@@ -257,6 +257,7 @@ class DenseGemmKernel:
         load_path: Literal["tma", "cpasync"] = "tma",
         swap_ab: bool = False,
         enable_iket: bool = False,
+        group_m: int = 1,
     ):
         self.acc_dtype = cutlass.Float32
         self.sf_vec_size = sf_vec_size
@@ -285,6 +286,7 @@ class DenseGemmKernel:
         self.use_m1_non_tma_c = use_m1_non_tma_c
         self.use_m1_non_tma_sfa = use_m1_non_tma_sfa
         self.load_path = load_path
+        self.group_m = group_m
         self.swap_ab = swap_ab
         # IKET is a compile-time diagnostic. Every marker is guarded with
         # const_expr so the default specialization contains no tracing ops.
@@ -609,6 +611,7 @@ class DenseGemmKernel:
             max_active_clusters,
             self.direct_one_m_tile_scheduler,
             self.split_k_slices,
+            self.group_m,
         )
 
         @cute.struct
@@ -2764,13 +2767,17 @@ class DenseGemmKernel:
         max_active_clusters,
         direct_one_m_tile_scheduler: bool,
         split_k_slices: int,
+        group_m: int = 1,
     ) -> tuple:
         c_shape = cute.slice_(tile_shape_mnk, (None, None, 0))
         gc = cute.zipped_divide(c, tiler=c_shape)
         num_ctas_mnl = gc[(0, (None, None, None))].shape
         cluster_shape_mnl = (1, 1, 1)
         tile_sched_params = utils.PersistentTileSchedulerParams(
-            num_ctas_mnl, cluster_shape_mnl
+            num_ctas_mnl,
+            cluster_shape_mnl,
+            swizzle_size=group_m,
+            raster_along_m=group_m == 1,
         )
         if cutlass.const_expr(split_k_slices > 1):
             grid = (1, split_k_slices, num_ctas_mnl[1])

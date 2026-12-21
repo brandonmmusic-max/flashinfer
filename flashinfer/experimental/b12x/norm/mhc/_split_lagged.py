@@ -1727,8 +1727,222 @@ class ReadOnlyFnPartial:
             cute.arch.griddepcontrol_launch_dependents()
 
 
+@cute.jit
+def _sinkhorn_4x4_lane0(
+    row_idx: Int32,
+    lane: Int32,
+    value: Float32,
+    inv: Float32,
+    scale: cute.Tensor,
+    bias: cute.Tensor,
+    comb: cute.Tensor,
+    hc_eps: Float32,
+    sinkhorn_iters: cutlass.Constexpr,
+) -> None:
+    """Gather the 4x4 matrix into lane 0 registers via uniform warp shuffles
+    and run Sinkhorn without warp-shuffle dependencies across iterations.
+    Pairwise tree sums match warp butterfly reduction bit-for-bit.
+    """
+    m00 = Float32(cute.arch.shuffle_sync(value, Int32(9)))
+    m01 = Float32(cute.arch.shuffle_sync(value, Int32(10)))
+    m02 = Float32(cute.arch.shuffle_sync(value, Int32(11)))
+    m03 = Float32(cute.arch.shuffle_sync(value, Int32(12)))
+    m10 = Float32(cute.arch.shuffle_sync(value, Int32(13)))
+    m11 = Float32(cute.arch.shuffle_sync(value, Int32(14)))
+    m12 = Float32(cute.arch.shuffle_sync(value, Int32(15)))
+    m13 = Float32(cute.arch.shuffle_sync(value, Int32(16)))
+    m20 = Float32(cute.arch.shuffle_sync(value, Int32(17)))
+    m21 = Float32(cute.arch.shuffle_sync(value, Int32(18)))
+    m22 = Float32(cute.arch.shuffle_sync(value, Int32(19)))
+    m23 = Float32(cute.arch.shuffle_sync(value, Int32(20)))
+    m30 = Float32(cute.arch.shuffle_sync(value, Int32(21)))
+    m31 = Float32(cute.arch.shuffle_sync(value, Int32(22)))
+    m32 = Float32(cute.arch.shuffle_sync(value, Int32(23)))
+    m33 = Float32(cute.arch.shuffle_sync(value, Int32(24)))
+    if lane == Int32(0):
+        sc2 = Float32(scale[2])
+        eps = hc_eps
+        m00 = m00 * inv * sc2 + Float32(bias[8])
+        m01 = m01 * inv * sc2 + Float32(bias[9])
+        m02 = m02 * inv * sc2 + Float32(bias[10])
+        m03 = m03 * inv * sc2 + Float32(bias[11])
+        m10 = m10 * inv * sc2 + Float32(bias[12])
+        m11 = m11 * inv * sc2 + Float32(bias[13])
+        m12 = m12 * inv * sc2 + Float32(bias[14])
+        m13 = m13 * inv * sc2 + Float32(bias[15])
+        m20 = m20 * inv * sc2 + Float32(bias[16])
+        m21 = m21 * inv * sc2 + Float32(bias[17])
+        m22 = m22 * inv * sc2 + Float32(bias[18])
+        m23 = m23 * inv * sc2 + Float32(bias[19])
+        m30 = m30 * inv * sc2 + Float32(bias[20])
+        m31 = m31 * inv * sc2 + Float32(bias[21])
+        m32 = m32 * inv * sc2 + Float32(bias[22])
+        m33 = m33 * inv * sc2 + Float32(bias[23])
+
+        rm0 = fmax_f32(fmax_f32(m00, m01), fmax_f32(m02, m03))
+        rm1 = fmax_f32(fmax_f32(m10, m11), fmax_f32(m12, m13))
+        rm2 = fmax_f32(fmax_f32(m20, m21), fmax_f32(m22, m23))
+        rm3 = fmax_f32(fmax_f32(m30, m31), fmax_f32(m32, m33))
+
+        m00 = cute.math.exp(m00 - rm0, fastmath=True)
+        m01 = cute.math.exp(m01 - rm0, fastmath=True)
+        m02 = cute.math.exp(m02 - rm0, fastmath=True)
+        m03 = cute.math.exp(m03 - rm0, fastmath=True)
+        m10 = cute.math.exp(m10 - rm1, fastmath=True)
+        m11 = cute.math.exp(m11 - rm1, fastmath=True)
+        m12 = cute.math.exp(m12 - rm1, fastmath=True)
+        m13 = cute.math.exp(m13 - rm1, fastmath=True)
+        m20 = cute.math.exp(m20 - rm2, fastmath=True)
+        m21 = cute.math.exp(m21 - rm2, fastmath=True)
+        m22 = cute.math.exp(m22 - rm2, fastmath=True)
+        m23 = cute.math.exp(m23 - rm2, fastmath=True)
+        m30 = cute.math.exp(m30 - rm3, fastmath=True)
+        m31 = cute.math.exp(m31 - rm3, fastmath=True)
+        m32 = cute.math.exp(m32 - rm3, fastmath=True)
+        m33 = cute.math.exp(m33 - rm3, fastmath=True)
+
+        r0 = cute.arch.rcp_approx((m00 + m01) + (m02 + m03))
+        r1 = cute.arch.rcp_approx((m10 + m11) + (m12 + m13))
+        r2 = cute.arch.rcp_approx((m20 + m21) + (m22 + m23))
+        r3 = cute.arch.rcp_approx((m30 + m31) + (m32 + m33))
+        m00 = m00 * r0 + eps
+        m01 = m01 * r0 + eps
+        m02 = m02 * r0 + eps
+        m03 = m03 * r0 + eps
+        m10 = m10 * r1 + eps
+        m11 = m11 * r1 + eps
+        m12 = m12 * r1 + eps
+        m13 = m13 * r1 + eps
+        m20 = m20 * r2 + eps
+        m21 = m21 * r2 + eps
+        m22 = m22 * r2 + eps
+        m23 = m23 * r2 + eps
+        m30 = m30 * r3 + eps
+        m31 = m31 * r3 + eps
+        m32 = m32 * r3 + eps
+        m33 = m33 * r3 + eps
+
+        c0 = cute.arch.rcp_approx(((m00 + m10) + (m20 + m30)) + eps)
+        c1 = cute.arch.rcp_approx(((m01 + m11) + (m21 + m31)) + eps)
+        c2 = cute.arch.rcp_approx(((m02 + m12) + (m22 + m32)) + eps)
+        c3 = cute.arch.rcp_approx(((m03 + m13) + (m23 + m33)) + eps)
+        m00 *= c0
+        m10 *= c0
+        m20 *= c0
+        m30 *= c0
+        m01 *= c1
+        m11 *= c1
+        m21 *= c1
+        m31 *= c1
+        m02 *= c2
+        m12 *= c2
+        m22 *= c2
+        m32 *= c2
+        m03 *= c3
+        m13 *= c3
+        m23 *= c3
+        m33 *= c3
+
+        for _ in cutlass.range_constexpr(sinkhorn_iters - 1):
+            r0 = cute.arch.rcp_approx(((m00 + m01) + (m02 + m03)) + eps)
+            r1 = cute.arch.rcp_approx(((m10 + m11) + (m12 + m13)) + eps)
+            r2 = cute.arch.rcp_approx(((m20 + m21) + (m22 + m23)) + eps)
+            r3 = cute.arch.rcp_approx(((m30 + m31) + (m32 + m33)) + eps)
+            m00 *= r0
+            m01 *= r0
+            m02 *= r0
+            m03 *= r0
+            m10 *= r1
+            m11 *= r1
+            m12 *= r1
+            m13 *= r1
+            m20 *= r2
+            m21 *= r2
+            m22 *= r2
+            m23 *= r2
+            m30 *= r3
+            m31 *= r3
+            m32 *= r3
+            m33 *= r3
+
+            c0 = cute.arch.rcp_approx(((m00 + m10) + (m20 + m30)) + eps)
+            c1 = cute.arch.rcp_approx(((m01 + m11) + (m21 + m31)) + eps)
+            c2 = cute.arch.rcp_approx(((m02 + m12) + (m22 + m32)) + eps)
+            c3 = cute.arch.rcp_approx(((m03 + m13) + (m23 + m33)) + eps)
+            m00 *= c0
+            m10 *= c0
+            m20 *= c0
+            m30 *= c0
+            m01 *= c1
+            m11 *= c1
+            m21 *= c1
+            m31 *= c1
+            m02 *= c2
+            m12 *= c2
+            m22 *= c2
+            m32 *= c2
+            m03 *= c3
+            m13 *= c3
+            m23 *= c3
+            m33 *= c3
+
+        cbase = Int64(row_idx) * Int64(16)
+        comb[cbase + Int64(0)] = m00
+        comb[cbase + Int64(1)] = m01
+        comb[cbase + Int64(2)] = m02
+        comb[cbase + Int64(3)] = m03
+        comb[cbase + Int64(4)] = m10
+        comb[cbase + Int64(5)] = m11
+        comb[cbase + Int64(6)] = m12
+        comb[cbase + Int64(7)] = m13
+        comb[cbase + Int64(8)] = m20
+        comb[cbase + Int64(9)] = m21
+        comb[cbase + Int64(10)] = m22
+        comb[cbase + Int64(11)] = m23
+        comb[cbase + Int64(12)] = m30
+        comb[cbase + Int64(13)] = m31
+        comb[cbase + Int64(14)] = m32
+        comb[cbase + Int64(15)] = m33
+
+
+@cute.jit
+def _sinkhorn_4x4_warp_parallel(
+    row_idx: Int32,
+    lane: Int32,
+    value: Float32,
+    inv: Float32,
+    scale: cute.Tensor,
+    bias: cute.Tensor,
+    comb: cute.Tensor,
+    hc_eps: Float32,
+    sinkhorn_iters: cutlass.Constexpr,
+) -> None:
+    """16-lane warp-parallel 4x4 Sinkhorn.
+
+    Avoids scalar SFU contention whenever more than 4 Sinkhorn warps execute
+    concurrently per SM (ReadOnlyFnFusedM18 at M=5..8 and wide-M _SplitFinalize
+    with num_warps < 16).
+    """
+    cvalue = Float32(cute.arch.shuffle_sync(value, lane + Int32(9)))
+    if lane < Int32(16):
+        cvalue = cvalue * inv * Float32(scale[2]) + Float32(bias[lane + Int32(8)])
+    rowmax = _warp_quad_allreduce_max(cvalue)
+    cvalue = cute.math.exp(cvalue - rowmax, fastmath=True)
+    rowsum = _warp_quad_allreduce_sum(cvalue)
+    cvalue = cvalue * cute.arch.rcp_approx(rowsum) + hc_eps
+    colsum = _warp_column4_allreduce_sum(cvalue) + hc_eps
+    cvalue = cvalue * cute.arch.rcp_approx(colsum)
+    for _ in cutlass.range_constexpr(sinkhorn_iters - 1):
+        rowsum = _warp_quad_allreduce_sum(cvalue) + hc_eps
+        cvalue = cvalue * cute.arch.rcp_approx(rowsum)
+        colsum = _warp_column4_allreduce_sum(cvalue) + hc_eps
+        cvalue = cvalue * cute.arch.rcp_approx(colsum)
+    if lane < Int32(16):
+        comb[Int64(row_idx) * Int64(16) + Int64(lane)] = cvalue
+
+
 class _SplitFinalize:
-    """Reduce split-K partials and run register-only 4x4 Sinkhorn to produce (pre_out, post_out, comb_out)."""
+    """Reduce split-K partials and run 4x4 Sinkhorn to produce (pre_out, post_out, comb_out)."""
 
     def __init__(
         self,
@@ -1741,6 +1955,7 @@ class _SplitFinalize:
         use_pdl: bool = True,
         num_splits: int | None = None,
         has_done_flag: bool = False,
+        use_lane0_sinkhorn: bool | None = None,
     ):
         self.hidden = int(hidden)
         self.rms_eps = float(rms_eps)
@@ -1760,6 +1975,17 @@ class _SplitFinalize:
                 self.num_warps = candidate_warps
                 break
         self.splits_per_warp = self.splits // self.num_warps
+        # Lane-0 register Sinkhorn avoids warp-shuffle stalls when at most 4
+        # Sinkhorn warps can co-reside per SM (num_warps >= 16 caps residency
+        # at 1536 // 512 = 3 CTAs/SM). Smaller CTA blocks (e.g. num_warps == 8
+        # on 48-SM GPUs) can co-reside up to 6 CTAs/SM and become SFU-bound at
+        # large M, so they default to 16-lane warp-parallel Sinkhorn unless the
+        # caller bounds M (such as raw_finalize_m8 for M <= 8).
+        self.use_lane0_sinkhorn = (
+            self.num_warps >= 16
+            if use_lane0_sinkhorn is None
+            else bool(use_lane0_sinkhorn)
+        )
 
     @cute.jit
     def __call__(
@@ -1841,7 +2067,6 @@ class _SplitFinalize:
             )
             prevalue = Float32(cute.arch.shuffle_sync(value, lane + 1))
             postvalue = Float32(cute.arch.shuffle_sync(value, lane + 5))
-            cvalue = Float32(cute.arch.shuffle_sync(value, lane + 9))
             if lane < 4:
                 pre[Int64(row) * Int64(4) + Int64(lane)] = Float32(1) / (
                     Float32(1)
@@ -1860,21 +2085,30 @@ class _SplitFinalize:
                         fastmath=True,
                     )
                 )
-            if lane < 16:
-                cvalue = cvalue * inv * Float32(scale[2]) + Float32(bias[lane + 8])
-            rowmax = _warp_quad_allreduce_max(cvalue)
-            cvalue = cute.math.exp(cvalue - rowmax, fastmath=True)
-            rowsum = _warp_quad_allreduce_sum(cvalue)
-            cvalue = cvalue * cute.arch.rcp_approx(rowsum) + Float32(self.hc_eps)
-            colsum = _warp_column4_allreduce_sum(cvalue) + Float32(self.hc_eps)
-            cvalue *= cute.arch.rcp_approx(colsum)
-            for _ in cutlass.range_constexpr(self.sinkhorn_iters - 1):
-                rowsum = _warp_quad_allreduce_sum(cvalue) + Float32(self.hc_eps)
-                cvalue *= cute.arch.rcp_approx(rowsum)
-                colsum = _warp_column4_allreduce_sum(cvalue) + Float32(self.hc_eps)
-                cvalue *= cute.arch.rcp_approx(colsum)
-            if lane < 16:
-                comb[Int64(row) * Int64(16) + Int64(lane)] = cvalue
+            if cutlass.const_expr(self.use_lane0_sinkhorn):
+                _sinkhorn_4x4_lane0(
+                    row,
+                    lane,
+                    value,
+                    inv,
+                    scale,
+                    bias,
+                    comb,
+                    Float32(self.hc_eps),
+                    self.sinkhorn_iters,
+                )
+            else:
+                _sinkhorn_4x4_warp_parallel(
+                    row,
+                    lane,
+                    value,
+                    inv,
+                    scale,
+                    bias,
+                    comb,
+                    Float32(self.hc_eps),
+                    self.sinkhorn_iters,
+                )
         if cutlass.const_expr(self.has_done_flag):
             cute.arch.sync_threads()
             if tid == Int32(0):
@@ -1904,9 +2138,9 @@ class ReadOnlyFnFusedM18:
        atomic on caller-owned ``arrive_counter`` (reset to 0 by the last CTA for
        CUDA-graph replay safety), reduces partials via 4-way unrolled L2-coherent
        ``ld.global.cg.f32`` (cooperatively across 8 warps when ``tokens == 1``,
-       or 1 warp per token in parallel for ``2 <= tokens <= 8``), runs 16-lane
-       warp-parallel 4x4 Sinkhorn matching ``_SplitFinalize``, and releases SM120
-       PDL dependents.
+       or 1 warp per token in parallel for ``2 <= tokens <= 8``), runs 4x4 Sinkhorn
+       (lane-0 register for ``M <= 4``, 16-lane warp-parallel for ``5 <= M <= 8``)
+       matching ``_SplitFinalize``, and releases SM120 PDL dependents.
 
     PDL precondition for ``use_pdl=True, wait_pdl=False``:
     ``wait_pdl=False`` keeps ``use_pdl=True`` on launch while omitting
@@ -2255,7 +2489,14 @@ class ReadOnlyFnFusedM18:
                         for w in cutlass.range_constexpr(8):
                             value += half_sum[w, lane]
                     self._finalize_row_warp(
-                        Int32(0), lane, value, scale, bias, pre, post, comb
+                        Int32(0),
+                        lane,
+                        value,
+                        scale,
+                        bias,
+                        pre,
+                        post,
+                        comb,
                     )
             else:
                 # 1 warp per token in parallel across all 8 warps (4-way pipelined L2 loads).
@@ -2305,7 +2546,15 @@ class ReadOnlyFnFusedM18:
                                     partials_base + idx * Int64(4)
                                 )
                     self._finalize_row_warp(
-                        warp, lane, value, scale, bias, pre, post, comb
+                        warp,
+                        lane,
+                        value,
+                        scale,
+                        bias,
+                        pre,
+                        post,
+                        comb,
+                        tokens=tokens,
                     )
             if cutlass.const_expr(self.has_done_flag):
                 cute.arch.sync_threads()
@@ -2314,6 +2563,52 @@ class ReadOnlyFnFusedM18:
             if const_expr(self.use_pdl and self.wait_pdl):
                 cute.arch.sync_threads()
                 cute.arch.griddepcontrol_launch_dependents()
+
+    @cute.jit
+    def _sinkhorn_lane0(
+        self,
+        row_fin: Int32,
+        lane: Int32,
+        value: Float32,
+        inv: Float32,
+        scale: cute.Tensor,
+        bias: cute.Tensor,
+        comb: cute.Tensor,
+    ):
+        _sinkhorn_4x4_lane0(
+            row_fin,
+            lane,
+            value,
+            inv,
+            scale,
+            bias,
+            comb,
+            Float32(self.hc_eps),
+            self.sinkhorn_iters,
+        )
+
+    @cute.jit
+    def _sinkhorn_warp_parallel(
+        self,
+        row_fin: Int32,
+        lane: Int32,
+        value: Float32,
+        inv: Float32,
+        scale: cute.Tensor,
+        bias: cute.Tensor,
+        comb: cute.Tensor,
+    ):
+        _sinkhorn_4x4_warp_parallel(
+            row_fin,
+            lane,
+            value,
+            inv,
+            scale,
+            bias,
+            comb,
+            Float32(self.hc_eps),
+            self.sinkhorn_iters,
+        )
 
     @cute.jit
     def _finalize_row_warp(
@@ -2326,6 +2621,7 @@ class ReadOnlyFnFusedM18:
         pre: cute.Tensor,
         post: cute.Tensor,
         comb: cute.Tensor,
+        tokens: Int32 | None = None,
     ):
         square = Float32(cute.arch.shuffle_sync(value, Int32(0)))
         inv = cute.math.rsqrt(
@@ -2334,7 +2630,6 @@ class ReadOnlyFnFusedM18:
         )
         prevalue = Float32(cute.arch.shuffle_sync(value, lane + Int32(1)))
         postvalue = Float32(cute.arch.shuffle_sync(value, lane + Int32(5)))
-        cvalue = Float32(cute.arch.shuffle_sync(value, lane + Int32(9)))
         if lane < Int32(4):
             pre[Int64(row_fin) * Int64(4) + Int64(lane)] = Float32(1.0) / (
                 Float32(1.0)
@@ -2353,21 +2648,15 @@ class ReadOnlyFnFusedM18:
                     fastmath=True,
                 )
             )
-        if lane < Int32(16):
-            cvalue = cvalue * inv * Float32(scale[2]) + Float32(bias[lane + Int32(8)])
-        rowmax = _warp_quad_allreduce_max(cvalue)
-        cvalue = cute.math.exp(cvalue - rowmax, fastmath=True)
-        rowsum = _warp_quad_allreduce_sum(cvalue)
-        cvalue = cvalue * cute.arch.rcp_approx(rowsum) + Float32(self.hc_eps)
-        colsum = _warp_column4_allreduce_sum(cvalue) + Float32(self.hc_eps)
-        cvalue *= cute.arch.rcp_approx(colsum)
-        for _ in cutlass.range_constexpr(self.sinkhorn_iters - 1):
-            rowsum = _warp_quad_allreduce_sum(cvalue) + Float32(self.hc_eps)
-            cvalue *= cute.arch.rcp_approx(rowsum)
-            colsum = _warp_column4_allreduce_sum(cvalue) + Float32(self.hc_eps)
-            cvalue *= cute.arch.rcp_approx(colsum)
-        if lane < Int32(16):
-            comb[Int64(row_fin) * Int64(16) + Int64(lane)] = cvalue
+        if const_expr(tokens is None):
+            self._sinkhorn_lane0(row_fin, lane, value, inv, scale, bias, comb)
+        else:
+            if tokens <= Int32(4):
+                self._sinkhorn_lane0(row_fin, lane, value, inv, scale, bias, comb)
+            else:
+                self._sinkhorn_warp_parallel(
+                    row_fin, lane, value, inv, scale, bias, comb
+                )
 
 
 def _cluster_post_y_norm_context_key(
@@ -2854,6 +3143,7 @@ def compile_readonly_fn_sinkhorn(
     raw_finalize_m8 = None
     raw_finalize_wide = None
     raw_fused_m18 = None
+    m8_fin = None
     programs = []
     with torch.cuda.device(ordinal):
         if need_m8:
@@ -2871,22 +3161,24 @@ def compile_readonly_fn_sinkhorn(
                 ),
             )
             programs.append(raw_partial_m8)
+            m8_fin = _SplitFinalize(
+                hidden,
+                rms_eps,
+                hc_eps,
+                sinkhorn_iters,
+                num_partials=m8_num_partials,
+                use_pdl=wait_pdl,
+                has_done_flag=has_done_flag,
+                use_lane0_sinkhorn=True,
+            )
             raw_finalize_m8 = b12x_compile(
-                _SplitFinalize(
-                    hidden,
-                    rms_eps,
-                    hc_eps,
-                    sinkhorn_iters,
-                    num_partials=m8_num_partials,
-                    use_pdl=wait_pdl,
-                    has_done_flag=has_done_flag,
-                ),
+                m8_fin,
                 *fake_f,
                 Int32(1),
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
                     "norm.mhc.split_finalize",
-                    6,
+                    7,
                     (
                         hidden,
                         m8_num_partials,
@@ -2895,6 +3187,7 @@ def compile_readonly_fn_sinkhorn(
                         sinkhorn_iters,
                         wait_pdl,
                         has_done_flag,
+                        m8_fin.use_lane0_sinkhorn,
                     ),
                 ),
             )
@@ -2914,25 +3207,31 @@ def compile_readonly_fn_sinkhorn(
                 ),
             )
             programs.append(raw_partial_wide)
-            if raw_finalize_m8 is not None and m8_num_partials == wide_num_partials:
+            wide_fin = _SplitFinalize(
+                hidden,
+                rms_eps,
+                hc_eps,
+                sinkhorn_iters,
+                num_partials=wide_num_partials,
+                use_pdl=wait_pdl,
+                has_done_flag=has_done_flag,
+            )
+            if (
+                raw_finalize_m8 is not None
+                and m8_fin is not None
+                and m8_num_partials == wide_num_partials
+                and wide_fin.use_lane0_sinkhorn == m8_fin.use_lane0_sinkhorn
+            ):
                 raw_finalize_wide = raw_finalize_m8
             else:
                 raw_finalize_wide = b12x_compile(
-                    _SplitFinalize(
-                        hidden,
-                        rms_eps,
-                        hc_eps,
-                        sinkhorn_iters,
-                        num_partials=wide_num_partials,
-                        use_pdl=wait_pdl,
-                        has_done_flag=has_done_flag,
-                    ),
+                    wide_fin,
                     *fake_f,
                     Int32(1),
                     current_cuda_stream(),
                     compile_spec=KernelCompileSpec.from_key(
                         "norm.mhc.split_finalize",
-                        6,
+                        7,
                         (
                             hidden,
                             wide_num_partials,
@@ -2941,6 +3240,7 @@ def compile_readonly_fn_sinkhorn(
                             sinkhorn_iters,
                             wait_pdl,
                             has_done_flag,
+                            wide_fin.use_lane0_sinkhorn,
                         ),
                     ),
                 )
@@ -2962,7 +3262,7 @@ def compile_readonly_fn_sinkhorn(
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
                     "norm.mhc.readonly_fn_fused_m18",
-                    8,
+                    9,
                     (
                         hidden,
                         fused_m18_ctas,

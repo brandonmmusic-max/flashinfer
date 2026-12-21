@@ -1787,6 +1787,7 @@ def _run_prefill_or_verify_case(
             valid_q_rows=case.total_q,
             k_rows=int(extend_kv_fp8[0].shape[0]),
             num_heads=cfg.index_n_heads,
+            compute_capability=tuple(torch.cuda.get_device_capability(device)),
         )
         _use_tiled_output = use_tiled_topk
         if _use_tiled_output and _prefill_block_k is None:
@@ -2092,6 +2093,7 @@ def _run_prefill_or_verify_case(
             valid_q_rows=case.total_q,
             k_rows=int(extend_kv_fp8[0].shape[0]),
             num_heads=cfg.index_n_heads,
+            compute_capability=tuple(torch.cuda.get_device_capability(device)),
         )
 
     return CaseReport(

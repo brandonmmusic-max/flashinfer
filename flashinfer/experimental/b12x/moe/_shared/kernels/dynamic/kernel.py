@@ -4216,29 +4216,31 @@ class MoEDynamicKernelBackend:
                         )
                         m1_blk_idx += flat_stride
 
-            if flat_tid < total_pairs:
+            m1_pair_idx = flat_tid
+            while m1_pair_idx < total_pairs:
                 m1_slot_expert_id = route_expert_id(
-                    topk_ids[flat_tid], num_experts, self.p8_route_ids
+                    topk_ids[m1_pair_idx], num_experts, self.p8_route_ids
                 )
                 if m1_slot_expert_id >= Int32(0) and m1_slot_expert_id < num_experts:
-                    m1_physical_row = flat_tid * Int32(self.tile_shape_mnk[0])
+                    m1_physical_row = m1_pair_idx * Int32(self.tile_shape_mnk[0])
                     if cutlass.const_expr(self.p8_route_ids):
                         # P8: FC1 divides a route index by top-k to gather its
                         # input token; FC2 needs distinct route output slots.
                         # Storing the token here would divide twice at M>1.
                         if cutlass.const_expr(self.deterministic_output):
-                            token_map[m1_physical_row] = flat_tid
+                            token_map[m1_physical_row] = m1_pair_idx
                         else:
-                            token_map[m1_physical_row] = flat_tid // num_topk
+                            token_map[m1_physical_row] = m1_pair_idx // num_topk
                     else:
                         token_map[m1_physical_row] = (
-                            flat_tid
+                            m1_pair_idx
                             if cutlass.const_expr(self.raw_routes)
                             else Int32(0)
                         )
-                    token_weights[m1_physical_row] = topk_weights[flat_tid].to(
+                    token_weights[m1_physical_row] = topk_weights[m1_pair_idx].to(
                         cutlass.Float32
                     )
+                m1_pair_idx += flat_stride
 
         cute.arch.sync_threads()
         self._resident_grid_barrier(

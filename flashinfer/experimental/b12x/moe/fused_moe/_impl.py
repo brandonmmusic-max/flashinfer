@@ -5050,10 +5050,24 @@ def _heuristic_moe_decode_config(
             # on odd SM counts so (mac * 4) % sms == 0 on 1..3-wave decode.
             max_active_clusters = max(1, sms // math.gcd(sms, 2))
         else:
-            max_active_clusters = (
-                12 if query.num_tokens < 12 else (16 if query.num_tokens <= 48 else 24)
-            )
-            max_active_clusters = min(max_active_clusters, sms)
+            quarter = max(1, sms // 4)
+            half = max(1, sms // 2)
+            if query.num_tokens < 12:
+                if 4 * quarter >= sms:
+                    max_active_clusters = quarter
+                elif 32 <= sms <= 64:
+                    max_active_clusters = 16
+                else:
+                    max_active_clusters = half
+            elif query.num_tokens <= 48:
+                if 32 <= sms <= 64:
+                    max_active_clusters = 16
+                elif sms < 32:
+                    max_active_clusters = half
+                else:
+                    max_active_clusters = quarter if 4 * quarter >= sms else half
+            else:
+                max_active_clusters = half
         micro_fc1_tile_n = 64
     return MoeDecodeConfig(
         backend=backend,
@@ -17052,16 +17066,6 @@ def _launch_dynamic_flat(
             effective_mac * 2,
             num_sm * 2,
         )
-        if (
-            _current_compute_capability() == (12, 1)
-            and E == 256
-            and k == 6144
-            and n == 1024
-            and 24 <= routed_rows <= 48
-        ):
-            # DSV4F TP2 decode saturates Spark's memory controllers with 24
-            # resident CTAs; a larger grid only adds barrier participants.
-            effective_mac = min(effective_mac, 24)
     if direct_routing:
         # One physical M tile per routed pair and one task per N128 slice.
         # Materialized M=1 has a second, wider route x N256 phase; size the

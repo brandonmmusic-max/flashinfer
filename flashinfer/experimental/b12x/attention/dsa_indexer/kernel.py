@@ -3074,11 +3074,67 @@ def _env_indexer_stream_scorer_enabled() -> bool:
     return raw.strip().lower() in {"1", "true", "on", "yes"}
 
 
-def _resolve_stream_scorer_ctas(*, device_index: int, q_rows: int) -> int:
-    """One wave of 1024-thread CTAs (1 CTA/SM) split evenly across rows."""
-    num_sms = int(effective_cooperative_sms(device_index))
+_SM121_STREAM_SCORER_MAX_SMS = 48
+_SM121_STREAM_SCORER_MAX_SPLIT_CTAS = 4
+_SM121_STREAM_SCORER_MIN_WAVE_GAIN_PCT = 78
+
+
+def _resolve_stream_scorer_ctas_for_sms(
+    *,
+    num_sms: int,
+    q_rows: int,
+    compute_capability: tuple[int, int] | None = None,
+) -> int:
+    """Resolve per-row CTA count for the 512-thread streamed paged scorer.
+
+    Non-SM121 devices keep ``ceil(num_sms / q_rows)`` (minimum 1). On SM121
+    (at most 48 SMs, 1 resident 512-thread CTA per SM due to ~70-76 KiB SMEM
+    against the 99 KiB opt-in limit), ``ceil`` pushes
+    non-divisor row counts into a partial second wave, and power-of-two row
+    counts such as 32 and 64 leave one-third of SMs idle in the tail wave.
+    Starting from the single-wave floor ``max(1, num_sms // q_rows)`` avoids
+    spilling into a partial wave, and splitting each row across 2..4 CTAs when
+    that reduces wave-normalized scorer work ``ceil(q_rows * sc / num_sms) / sc``
+    by at least 22% fills whole SM waves (for example, 3 CTAs/row at 32 and 64
+    rows yields 96 and 192 CTAs, or 2 and 4 full waves on 48 SMs).
+    """
+    sms = max(1, int(num_sms))
     rows = max(1, int(q_rows))
-    return max(1, (num_sms + rows - 1) // rows)
+    default_ctas = max(1, (sms + rows - 1) // rows)
+    if compute_capability != (12, 1) or sms > _SM121_STREAM_SCORER_MAX_SMS:
+        return default_ctas
+    base_ctas = max(1, sms // rows)
+    base_waves = (rows * base_ctas + sms - 1) // sms
+    best_ctas = base_ctas
+    best_waves = base_waves
+    for ctas in range(1, _SM121_STREAM_SCORER_MAX_SPLIT_CTAS + 1):
+        waves = (rows * ctas + sms - 1) // sms
+        if waves * best_ctas < best_waves * ctas or (
+            waves * best_ctas == best_waves * ctas and ctas < best_ctas
+        ):
+            best_ctas = ctas
+            best_waves = waves
+    if (
+        best_ctas > base_ctas
+        and best_waves * base_ctas * 100
+        > base_waves * best_ctas * _SM121_STREAM_SCORER_MIN_WAVE_GAIN_PCT
+    ):
+        return base_ctas
+    return best_ctas
+
+
+def _resolve_stream_scorer_ctas(*, device_index: int, q_rows: int) -> int:
+    """One wave of 512-thread CTAs (1 CTA/SM) split across rows."""
+    num_sms = int(effective_cooperative_sms(device_index))
+    compute_capability: tuple[int, int] | None = None
+    if torch.cuda.is_available():
+        props = torch.cuda.get_device_properties(device_index)
+        compute_capability = (int(props.major), int(props.minor))
+    return _resolve_stream_scorer_ctas_for_sms(
+        num_sms=num_sms,
+        q_rows=q_rows,
+        compute_capability=compute_capability,
+    )
 
 
 @lru_cache(maxsize=None)

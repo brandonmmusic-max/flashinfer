@@ -30,7 +30,7 @@ from b12x._lib.program_cache import register_program_cache
 from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
 from b12x._lib.intrinsics.packed import f32_to_raw_bits
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import current_cuda_stream, get_active_sm_count
 from b12x._lib.utils.pointers import make_ptr
 
 _CACHE: dict[tuple, object] = {}
@@ -470,11 +470,7 @@ def compile_score_representatives(
     device_index = prepared_query.device.index
     if device_index is None:
         device_index = torch.cuda.current_device()
-    workers = (
-        2 * torch.cuda.get_device_properties(device_index).multi_processor_count
-        if bounded
-        else 0
-    )
+    workers = 2 * get_active_sm_count(device_index) if bounded else 0
     geometry = (
         int(caps.index_heads),
         int(caps.index_head_dim),
@@ -491,9 +487,6 @@ def compile_score_representatives(
         workers,
         bool(indices_only),
     )
-    device_index = prepared_query.device.index
-    if device_index is None:
-        device_index = torch.cuda.current_device()
     with torch.cuda.device(device_index):
         compile_key = (geometry, tuple(t.dtype for t in tensors))
         key = (device_index, compile_key)

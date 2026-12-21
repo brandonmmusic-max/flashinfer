@@ -11,6 +11,7 @@ from b12x.moe._shared.kernels.activations import (
     moe_activation_w1_rows,
     normalize_relu2_clamp_scale_for_activation,
 )
+from b12x.moe._shared.kernels.w4a8.weights import W4A8_DEFAULT_WEIGHT_PACK
 from b12x.moe._shared.trellis_codebooks import (
     MUL1,
     TRELLIS256_BITS,
@@ -1991,22 +1992,35 @@ def _sm121_csf_default_config(
             )
             if _csf_inline_eligible(query, promoted):
                 config = promoted
-        if (
+        w4a8_inline_ok = query.quant_mode == "w4a8_mx" and (
             (
-                nvfp4
-                or (
-                    query.quant_mode == "w4a8_mx"
-                    and not _compact_n64_w4a8_query(query)
-                    and not query.prequantized_input
-                )
+                not _compact_n64_w4a8_query(query)
+                and not query.prequantized_input
+                and config.dynamic_tile_m in {16, 32}
             )
+            or config.dynamic_tile_m == 128
+        )
+        if (
+            ((nvfp4 and config.dynamic_tile_m in {16, 32}) or w4a8_inline_ok)
             and _csf_inline_eligible(query, config)
             and query.num_tokens >= 8
-            and config.dynamic_tile_m in {16, 32}
+            and config.dynamic_tile_m is not None
             and query.routed_rows <= config.dynamic_tile_m * query.num_experts
         ):
             return replace(config, csf_inline_scales=True)
     return config
+
+
+_SM120_SMALL_EXPERT_EXPANDED_CSF_MAX_SCALE_BYTES = 48 * 1024 * 1024
+
+
+def _w4a8_mx_expanded_scale_bytes(query: MoeDecodeQuery) -> int:
+    """Return total expanded UE8M0 scale-plane bytes across all experts for W4A8-MX."""
+    w1_rows = moe_activation_w1_rows(query.activation, query.intermediate_size)
+    bytes_per_expert = w1_rows * ((query.hidden_size + 31) // 32) + (
+        query.hidden_size * ((query.intermediate_size + 31) // 32)
+    )
+    return query.num_experts * bytes_per_expert
 
 
 def _csf_default_config(query, config, device):
@@ -2024,11 +2038,30 @@ def _csf_default_config(query, config, device):
         and query.quant_mode == "w4a8_mx"
         and query.num_tokens >= _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
     )
+    # On SM120 Blackwell GPUs (48 to 128 MiB L2 cache; 128 MiB on RTX PRO 6000
+    # Blackwell), small expert tables (<= 128 experts) whose expanded UE8M0
+    # scale planes fit within 48 MiB (e.g. 6 to 45 MiB for E=64/128 with
+    # H<=5120, I<=768, versus 54 MiB for E=128, H=6144, I=768 which spills
+    # out of the L2 working set) stay L2-resident across FC1/FC2 tiles. In
+    # high-occupancy split-materialized prefill (dynamic_tile_m in {64, 128},
+    # routed_rows > 32 * num_experts), avoiding repeated inline CSF bit-unpack
+    # inside the MMA loop outweighs the per-call scale expansion cost.
+    sm120_small_expert_expanded = (
+        device.compute_capability == (12, 0)
+        and query.quant_mode == "w4a8_mx"
+        and query.num_experts <= 128
+        and _w4a8_mx_expanded_scale_bytes(query)
+        <= _SM120_SMALL_EXPERT_EXPANDED_CSF_MAX_SCALE_BYTES
+        and config.backend == "dynamic"
+        and config.dynamic_tile_m in {64, 128}
+        and query.routed_rows > 32 * query.num_experts
+    )
     if _compact_w4a8_query(query):
         result = replace(
             config,
             csf_inline_scales=bool(
                 not prefill_full_inline_suppressed
+                and not sm120_small_expert_expanded
                 and _csf_inline_eligible(query, config)
                 and (
                     config.backend == "micro"
@@ -2048,7 +2081,15 @@ def _csf_default_config(query, config, device):
             result = replace(result, csf_inline_phase2=True)
         return result
     if device.compute_capability == (12, 1):
-        return _sm121_csf_default_config(query, config)
+        result = _sm121_csf_default_config(query, config)
+        if (
+            not result.csf_inline_scales
+            and query.quant_mode == "w4a8_mx"
+            and query.num_tokens >= _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
+            and _csf_inline_phase2_eligible(query, result)
+        ):
+            result = replace(result, csf_inline_phase2=True)
+        return result
     if device.compute_capability != (12, 0):
         return config
     if config.backend == "micro" and config.nvfp4_decode_tc:
@@ -2117,6 +2158,7 @@ def _csf_default_config(query, config, device):
         config,
         csf_inline_scales=bool(
             not prefill_full_inline_suppressed
+            and not sm120_small_expert_expanded
             and _csf_inline_eligible(query, config)
             and query.num_tokens >= min_tokens
             and query.routed_rows <= max_rows_per_expert * query.num_experts
@@ -2197,12 +2239,14 @@ def _sm121_w4a8_mx_default_config(
     config: MoeDecodeConfig,
     device: DeviceIdentity | None,
 ) -> MoeDecodeConfig:
-    """Promote eligible SM121 non-CSF W4A8-MX plans to split-materialized M128.
+    """Promote eligible SM121 W4A8-MX plans to split-materialized M128.
 
     On GB10 (SM121, 48 SMs, 24 MiB L2, 273 GB/s LPDDR5X), the three-stage
     split-materialized W4A8-MX M128 kernels dynamically narrow active-row
     execution across 16..128 rows while streaming repacked weights once per
-    expert tile:
+    expert tile. CSF-weighted gated (``silu``/``situ``) plans join the M128
+    prefill promotion at ``num_tokens >= 1024`` while preserving prior CSF
+    defaults below 1024 tokens and for ``clamped_relu2``:
 
     - Non-compact gated W4A8-MX BF16 decode (``1 <= num_tokens <= 4``,
       ``intermediate_size >= 256``, ``hidden_size >= 1024``,
@@ -2234,7 +2278,7 @@ def _sm121_w4a8_mx_default_config(
         or device.compute_capability != (12, 1)
         or query.quant_mode != "w4a8_mx"
         or query.source_format != "fp4_e8m0_k32"
-        or query.csf_inline_scales
+        or (query.csf_inline_scales and (is_clamped_relu2 or query.num_tokens < 1024))
         or query.activation not in {"silu", "situ", CLAMPED_RELU2}
         or query.io_dtype != "bfloat16"
         or query.output_layout != "token"
@@ -2579,6 +2623,25 @@ def _default_config(
             and not sm121_unmaterialized
         ),
     )
+    if (
+        device is not None
+        and device.compute_capability == (12, 1)
+        and device.sm_count > 0
+        and config.backend == "dynamic"
+        and config.dynamic_tile_m in {16, 32}
+        and not config.packed_m32
+        and config.max_active_clusters is None
+        and _repacked_w4a8_decode_query(query)
+        and query.controls.get("dynamic_w4a8_repacked") is not False
+        and query.num_experts == 256
+        and query.hidden_size == 6144
+        and query.intermediate_size == 1024
+        and 24 <= query.routed_rows <= 48
+    ):
+        # Repacked M16/M32 decode on SM121 saturates memory bandwidth at half
+        # the active SM count (24 resident CTAs on 48-SM GB10). Express this as
+        # the no-tune default so autotune and explicit configs govern the grid.
+        config = replace(config, max_active_clusters=(device.sm_count + 1) // 2)
     return config
 
 
@@ -2759,7 +2822,13 @@ def _launch_parameter_space(query, device):
         limit = 2 * device.sm_count
         ladder = sorted(
             {1 << exponent for exponent in range(limit.bit_length())}
-            | {device.sm_count, max(1, 3 * limit // 4), max(1, 7 * limit // 8), limit}
+            | {
+                max(1, (device.sm_count + 1) // 2),
+                device.sm_count,
+                max(1, 3 * limit // 4),
+                max(1, 7 * limit // 8),
+                limit,
+            }
         )
         return ParameterSpace.create(
             tuple(
@@ -2956,51 +3025,7 @@ def _tuning_parameters(query, device):
     extra_values = dict(w4a16_values)
     from ._impl import _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
 
-    if (
-        device is not None
-        and device.compute_capability == (12, 0)
-        and query.quant_mode == "w4a8_mx"
-        and query.csf_inline_scales
-        and query.num_tokens >= _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
-    ):
-        default_cfg = _default_config(query, device)
-        if not default_cfg.csf_inline_scales:
-            extra_values["csf_inline_scales"] = (False,)
-        # Gate each SM120 wide-M prefill lockout on exact eligibility and
-        # consistency with default_cfg so effort="off" never excludes
-        # default_cfg and the candidate space is never emptied.
-        phase2_probe = replace(
-            default_cfg, csf_inline_scales=False, csf_inline_phase2=False
-        )
-        phase2_eligible = _csf_inline_phase2_eligible(query, phase2_probe)
-        if not phase2_eligible:
-            extra_values["csf_inline_phase2"] = (False,)
-        elif query.num_tokens >= 4096 and default_cfg.csf_inline_phase2:
-            extra_values["csf_inline_phase2"] = (True,)
-        else:
-            extra_values["csf_inline_phase2"] = (False, True)
-        if (
-            default_cfg.backend == "dynamic"
-            and default_cfg.dynamic_tile_m == 128
-            and query.controls.get("dynamic_tile_mn") is None
-        ):
-            extra_values["dynamic_tile_m"] = (128,)
-        prequant_triton_ok = (
-            query.prequantized_input
-            and default_cfg.backend == "dynamic"
-            and default_cfg.dynamic_route_mode == "grouped"
-            and default_cfg.route_planner == "triton"
-            and not query.deterministic_output
-            and query.activation in {"silu", "situ", CLAMPED_RELU2}
-            and 0 < query.routed_rows <= 131072
-            and query.controls.get("dynamic_work_source", "materialized_queue")
-            in {"materialized_queue", "persistent_grid"}
-        )
-        if prequant_triton_ok:
-            extra_values["route_planner"] = ("triton",)
-            if default_cfg.max_active_clusters is None:
-                extra_values["max_active_clusters"] = (None,)
-    elif not query.csf_inline_scales:
+    if not query.csf_inline_scales:
         extra_values["csf_inline_phase2"] = (False,)
     if _compact_n64_external_route_plan_requires_m16(launch_query):
         extra_values["dynamic_tile_m"] = (16,)
@@ -3052,8 +3077,8 @@ def _tuning_parameters(query, device):
         and not _compact_n64_w4a8_query(launch_query)
         and default_cfg_for_w4a8 is not None
     )
-    prequant_triton_lock = bool(
-        compact_w4a8
+    shared_prequant_triton = bool(
+        default_cfg_for_w4a8 is not None
         and query.prequantized_input
         and not query.deterministic_output
         and query.activation in {"silu", "situ", CLAMPED_RELU2}
@@ -3061,8 +3086,10 @@ def _tuning_parameters(query, device):
         and query.controls.get("dynamic_work_source", "materialized_queue")
         in {"materialized_queue", "persistent_grid"}
         and default_cfg_for_w4a8.backend == "dynamic"
+        and default_cfg_for_w4a8.dynamic_route_mode == "grouped"
         and default_cfg_for_w4a8.route_planner == "triton"
     )
+    prequant_triton_lock = bool(compact_w4a8 and shared_prequant_triton)
     packed_m32_band = bool(
         is_sm120
         and _W4A8_PACKED_M32_MIN_TOKENS
@@ -3193,6 +3220,62 @@ def _tuning_parameters(query, device):
         compact_micro_fc1_min_blocks,
     )
 
+    sm120_wide_prefill_lock = bool(
+        is_sm120
+        and device.sm_count >= 128
+        and query.quant_mode == "w4a8_mx"
+        and query.csf_inline_scales
+        and query.num_tokens >= _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
+        and default_cfg_for_w4a8 is not None
+    )
+    if sm120_wide_prefill_lock:
+        sm120_wide_lock_inline_false = not default_cfg_for_w4a8.csf_inline_scales
+        phase2_probe = replace(
+            default_cfg_for_w4a8, csf_inline_scales=False, csf_inline_phase2=False
+        )
+        phase2_eligible = _csf_inline_phase2_eligible(query, phase2_probe)
+        if not phase2_eligible:
+            sm120_wide_phase2_allowed = (False,)
+        elif query.num_tokens >= 4096 and default_cfg_for_w4a8.csf_inline_phase2:
+            sm120_wide_phase2_allowed = (True,)
+        else:
+            sm120_wide_phase2_allowed = (False, True)
+        sm120_wide_lock_tile_m128 = bool(
+            default_cfg_for_w4a8.backend == "dynamic"
+            and default_cfg_for_w4a8.dynamic_tile_m == 128
+            and query.controls.get("dynamic_tile_mn") is None
+        )
+        sm120_wide_lock_prequant_triton = shared_prequant_triton
+        sm120_wide_lock_mac_none = bool(
+            sm120_wide_lock_prequant_triton
+            and default_cfg_for_w4a8.max_active_clusters is None
+        )
+    else:
+        sm120_wide_lock_inline_false = False
+        sm120_wide_phase2_allowed = (False, True)
+        sm120_wide_lock_tile_m128 = False
+        sm120_wide_lock_prequant_triton = False
+        sm120_wide_lock_mac_none = False
+
+    def sm120_wide_prefill_w4a8_search(p):
+        if not sm120_wide_prefill_lock:
+            return True
+        if sm120_wide_lock_inline_false and p["csf_inline_scales"]:
+            return False
+        if p["csf_inline_phase2"] not in sm120_wide_phase2_allowed:
+            return False
+        if (
+            sm120_wide_lock_tile_m128
+            and p["backend"] == "dynamic"
+            and p["dynamic_tile_m"] != 128
+        ):
+            return False
+        if sm120_wide_lock_prequant_triton and p["route_planner"] != "triton":
+            return False
+        if sm120_wide_lock_mac_none and p["max_active_clusters"] is not None:
+            return False
+        return True
+
     def compact_small_sm_grid_exact(p):
         if (
             p["backend"] != "micro"
@@ -3217,7 +3300,20 @@ def _tuning_parameters(query, device):
             fc1_split_k=True,
             sm_count=device.sm_count,
         )
-        return (mac * min_blocks) % device.sm_count == 0
+        sms = device.sm_count
+        if (mac * min_blocks) % sms == 0:
+            return True
+        # Preserve wave-aligned SM-relative rungs when sm_count is not divisible
+        # by min_blocks (e.g., 34-SM GPUs or odd Green Context partitions) so
+        # default search never collapses to a single capped grid.
+        return mac in {
+            max(1, (wave * sms) // min_blocks) for wave in range(1, min_blocks + 1)
+        }
+
+    def large_prefill_w4a8_guard(p):
+        if launch_query.quant_mode != "w4a8_mx" or launch_query.num_tokens < 512:
+            return True
+        return p["backend"] != "micro"
 
     return ParameterSpace.create(
         space.knobs,
@@ -3253,8 +3349,10 @@ def _tuning_parameters(query, device):
         efficiency_predicates=(
             compact_packed_search,
             compact_w4a8_search,
+            sm120_wide_prefill_w4a8_search,
             uniform_trellis_search,
             compact_small_sm_grid_exact,
+            large_prefill_w4a8_guard,
             # Caps below a quarter of the ladder's top rung never win a race.
             lambda p: (
                 p["max_active_clusters"] is None
@@ -3318,6 +3416,24 @@ class MoeNvfp4DecodeTcDirectPoolQuery:
     swiglu_beta: float | None = None
     fast_math: bool = True
     csf_inline_scales: bool = False
+
+
+@dataclass(frozen=True, kw_only=True)
+class MoeW4a8TinyDecodeDirectPoolQuery:
+    """Immutable ABI for the prepared W4A8 tiny-decode direct-pool launch."""
+
+    max_tokens: int
+    hidden_size: int
+    intermediate_size: int
+    top_k: int
+    num_experts: int
+    ids_dtype: str = "int32"
+    weights_dtype: str = "float32"
+    activation: str = "silu"
+    swiglu_limit: float | None = None
+    relu2_clamp_scale: float | None = None
+    weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK
+    use_pdl: bool | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -3442,6 +3558,38 @@ def _validate_nvfp4_decode_tc_direct_pool_query(
         )
 
 
+def _validate_w4a8_tiny_decode_direct_pool_query(
+    query: MoeW4a8TinyDecodeDirectPoolQuery, device
+) -> None:
+    if device is not None and device.compute_capability[0] < 12:
+        raise ValueError("W4A8 tiny decode direct-pool requires SM120+ hardware")
+    if query.ids_dtype not in {"int32", "int64"}:
+        raise TypeError("W4A8 tiny decode direct-pool ids_dtype must be int32 or int64")
+    if query.weights_dtype != "float32":
+        raise TypeError("W4A8 tiny decode direct-pool weights_dtype must be float32")
+    from b12x.moe._shared.kernels.w4a8_tiny_decode_direct_pool import (
+        w4a8_tiny_decode_direct_pool_supported,
+    )
+
+    if not w4a8_tiny_decode_direct_pool_supported(
+        k=query.hidden_size,
+        inter=query.intermediate_size,
+        m=query.max_tokens,
+        top_k=query.top_k,
+        num_experts=query.num_experts,
+        activation=query.activation,
+        weight_pack=query.weight_pack,
+        swiglu_limit=query.swiglu_limit,
+        relu2_clamp_scale=query.relu2_clamp_scale,
+    ):
+        raise ValueError(
+            "unsupported W4A8 tiny decode direct-pool geometry "
+            f"(max_tokens={query.max_tokens}, hidden_size={query.hidden_size}, "
+            f"intermediate_size={query.intermediate_size}, top_k={query.top_k}, "
+            f"num_experts={query.num_experts}, activation={query.activation!r})"
+        )
+
+
 def _validate_nvfp4_prefill_direct_pool_query(
     query: MoeNvfp4PrefillDirectPoolQuery, device
 ) -> None:
@@ -3520,6 +3668,16 @@ NVFP4_DECODE_TC_DIRECT_POOL_TUNING = replace(
     validate_query=_validate_nvfp4_decode_tc_direct_pool_query,
 )
 
+W4A8_TINY_DECODE_DIRECT_POOL_TUNING = make_fixed_contract(
+    component_id="moe.w4a8_tiny_decode_direct_pool",
+    query_type=MoeW4a8TinyDecodeDirectPoolQuery,
+    backend="cutedsl",
+)
+W4A8_TINY_DECODE_DIRECT_POOL_TUNING = replace(
+    W4A8_TINY_DECODE_DIRECT_POOL_TUNING,
+    validate_query=_validate_w4a8_tiny_decode_direct_pool_query,
+)
+
 NVFP4_PREFILL_DIRECT_POOL_TUNING = make_fixed_contract(
     component_id="moe.nvfp4_prefill_direct_pool",
     query_type=MoeNvfp4PrefillDirectPoolQuery,
@@ -3543,7 +3701,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=validate_moe_decode_config,
     default_config=_default_config,
-    candidate_contract_version=91,
+    candidate_contract_version=93,
     knobs=(
         Knob(
             name="backend",

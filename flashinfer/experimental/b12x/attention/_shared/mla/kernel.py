@@ -55,6 +55,7 @@ from b12x._lib.intrinsics.sync import (
     fence_acq_rel_gpu,
     st_relaxed_gpu_u32,
 )
+from b12x._lib.utils.device import get_active_sm_count
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 
 from .decode_math import (
@@ -4821,11 +4822,7 @@ def run_unified_decode(
         num_main_chunks = (topk + _CAND_WINDOW - 1) // _CAND_WINDOW
         num_extra_chunks = (extra_topk + _CAND_WINDOW - 1) // _CAND_WINDOW
         max_chunks = int(workspace.max_chunks_per_row)
-        sm_count = (
-            int(torch.cuda.get_device_properties(q_all.device).multi_processor_count)
-            if q_all.is_cuda
-            else None
-        )
+        sm_count = int(get_active_sm_count(q_all.device)) if q_all.is_cuda else None
         h16_allowed = bool(
             int(model_type) == int(ModelType.DSV4)
             and heads % 16 == 0

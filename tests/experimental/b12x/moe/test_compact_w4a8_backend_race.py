@@ -48,9 +48,10 @@ def _choices(device, tokens, effort="default"):
 def test_inline_and_expansion_are_both_candidates(device, effort, tokens):
     plan = TUNING.eligible_plan(_query(tokens, effort), device)
     configs = [config for _, config in plan.candidates]
-    if device == RTX and tokens >= 3072:
-        # Wide-M SM120 W4A8 prefill uses asymmetric Phase-2 inline CSF
-        # (csf_inline_scales=False, csf_inline_phase2=True) to keep Phase-1 at reg=232.
+    if device == RTX and tokens >= 3072 and effort != "audit":
+        # Wide-M SM120 (>=128-SM) default search prunes full inline CSF in favor
+        # of asymmetric Phase-2 inline CSF; audit effort lifts that efficiency
+        # predicate so full inline CSF remains explorable.
         assert any(cfg.csf_inline_phase2 for cfg in configs)
         assert all(not cfg.csf_inline_scales for cfg in configs)
     else:
@@ -58,31 +59,85 @@ def test_inline_and_expansion_are_both_candidates(device, effort, tokens):
         assert any(not cfg.csf_inline_scales for cfg in configs)
 
 
-@pytest.mark.parametrize("tokens", [4, 8, 16, 64, 1024])
-def test_micro_and_dynamic_race_through_1024_tokens(tokens):
+@pytest.mark.parametrize("tokens", [4, 8, 16, 64, 256])
+def test_micro_and_dynamic_race_below_512_tokens(tokens):
     assert {"micro", "dynamic"} <= {backend for backend, _ in _choices(GB10, tokens)}
 
 
 @pytest.mark.parametrize("device", [GB10, RTX])
-@pytest.mark.parametrize("effort", ["default", "audit"])
-@pytest.mark.parametrize("tokens", [2048, 4096])
-def test_capped_micro_survives_past_the_uncapped_grid_limit(device, effort, tokens):
-    # Direct compact FC2 uses grid.z = tokens * ceil(hidden / 128). Only the
-    # uncapped assignment exceeds CUDA's 65535 limit here; a cluster cap
-    # grid-strides the launch and keeps micro legal.
-    configs = [
+@pytest.mark.parametrize("tokens", [512, 1024, 2048, 4096])
+def test_large_prefill_w4a8_guard_prunes_default_and_preserves_audit(device, tokens):
+    # W4A8-MX large prefill (num_tokens >= 512) excludes the micro backend and
+    # sub-quarter max_active_clusters caps under default effort, while audit
+    # effort retains capability-legal micro and full cluster-cap coverage.
+    default_configs = [
         config
-        for _, config in TUNING.eligible_plan(_query(tokens, effort), device).candidates
+        for _, config in TUNING.eligible_plan(
+            _query(tokens, "default"), device
+        ).candidates
     ]
-    micro = [config for config in configs if config.backend == "micro"]
-    assert micro
-    assert all(config.max_active_clusters is not None for config in micro)
+    assert default_configs
+    assert all(config.backend != "micro" for config in default_configs)
+    top_cap = device.sm_count
+    assert all(
+        config.max_active_clusters is None or 4 * config.max_active_clusters >= top_cap
+        for config in default_configs
+    )
+
+    audit_plan = TUNING.eligible_plan(_query(tokens, "audit"), device)
+    audit_configs = [config for _, config in audit_plan.candidates]
+    audit_micro = [config for config in audit_configs if config.backend == "micro"]
+    assert audit_micro
+    assert any(
+        config.max_active_clusters is not None
+        and 4 * config.max_active_clusters < top_cap
+        for config in audit_configs
+    )
+    # Direct compact FC2 uses grid.z = tokens * ceil(hidden / 128). Past the
+    # uncapped 65535 grid limit, capped micro survives in audit search and
+    # TUNING.lower() accepts it cleanly.
+    if tokens >= 2048:
+        assert all(config.max_active_clusters is not None for config in audit_micro)
+    micro_payload = FrozenMapping(audit_micro[0].to_dict())
+    assert (
+        TUNING.lower(_query(tokens, "audit"), device, micro_payload) == audit_micro[0]
+    )
 
 
-def test_off_effort_keeps_expansion():
-    # `effort=off` runs no race; high-density prefill stays expansion.
-    config = TUNING.configure(_query(2048, "off"), device=GB10, search=False).default
-    assert not config.csf_inline_scales
+def test_off_effort_selects_m128_inline_or_phase2_by_density():
+    # On SM121, M >= 1024 compact-N64 silu promotes to M128 and keeps full
+    # inline CSF while routed_rows <= 128 * num_experts (E=384, k=6, M=3072 ->
+    # r/e=48). Above 128 rows/expert at M >= 3072 (E=128, k=8, M=3072 ->
+    # r/e=192), it enables phase-2 inline CSF. SM120 keeps M >= 3072 full-inline
+    # suppression with phase-2 inline CSF.
+    gb10_inline = TUNING.configure(
+        _query(3072, "off"), device=GB10, search=False
+    ).default
+    assert gb10_inline.dynamic_tile_m == 128
+    assert gb10_inline.csf_inline_scales is True
+    assert gb10_inline.csf_inline_phase2 is False
+
+    gb10_high_re = TUNING.configure(
+        _query(
+            3072,
+            "off",
+            num_experts=128,
+            route_num_experts=128,
+            top_k=8,
+            routed_rows=3072 * 8,
+        ),
+        device=GB10,
+        search=False,
+    ).default
+    assert gb10_high_re.dynamic_tile_m == 128
+    assert gb10_high_re.csf_inline_scales is False
+    assert gb10_high_re.csf_inline_phase2 is True
+
+    rtx_suppressed = TUNING.configure(
+        _query(3072, "off"), device=RTX, search=False
+    ).default
+    assert rtx_suppressed.csf_inline_scales is False
+    assert rtx_suppressed.csf_inline_phase2 is True
 
 
 def test_gb10_launch_ladder_includes_quarter_sm_clusters():

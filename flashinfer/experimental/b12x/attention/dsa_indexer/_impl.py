@@ -150,8 +150,10 @@ def clear_indexer_caches() -> None:
     """Clear any cached DSA indexer runtime state."""
     clear_indexer_kernel_cache()
     clear_tiled_topk_kernel_cache()
+    from .fp8_grouped_decode import clear_fp8_grouped_decode_cache
     from .mxfp4 import _compile as compile_mxfp4
 
+    clear_fp8_grouped_decode_cache()
     compile_mxfp4.cache_clear()
 
 
@@ -1584,15 +1586,19 @@ def contiguous_tiled_topk(
             output_values=output_values,
             output_indices=output_indices,
         )
-    prefill_block_k = (
-        int(binding.prefill_block_k)
-        if binding is not None and binding.prefill_block_k is not None
-        else resolve_contiguous_prefill_block_k(
+    if binding is not None and binding.prefill_block_k is not None:
+        prefill_block_k = int(binding.prefill_block_k)
+    else:
+        compute_capability: tuple[int, int] | None = None
+        if q_fp8.device.type == "cuda":
+            props = torch.cuda.get_device_properties(q_fp8.device)
+            compute_capability = (int(props.major), int(props.minor))
+        prefill_block_k = resolve_contiguous_prefill_block_k(
             valid_q_rows=int(k_start.shape[0]),
             k_rows=int(k_quant.shape[0]),
             num_heads=int(q_fp8.shape[1]),
+            compute_capability=compute_capability,
         )
-    )
     if prefill_block_k is None:
         # This API explicitly requests tiled logits for immediate tiled top-k.
         # The decode scorer does not produce that layout, so force the standard
