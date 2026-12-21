@@ -244,3 +244,122 @@ def test_sm121_defaults_avoid_redundant_kv_head_splits():
                         assert off_set == {default}
                         assert def_set == {default}
                         assert default in audit_set
+
+
+def test_sm120_fp8_single_split_budget_defaults_unsplit():
+    gb10 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+    rtx_5080 = DeviceIdentity("nvidia", (12, 0), 84, "RTX 5080")
+
+    # When max_splits >= 2 on 188-SM SM120 (work <= 94, e.g. 32 or 64),
+    # full-context FP8 decode stays split so KV is read once across splits.
+    for batch, hkv, exp_splits in ((16, 2, 5), (32, 2, 2), (47, 2, 2), (16, 4, 2)):
+        q_split = query(
+            kv_dtype="float8_e4m3fn",
+            num_q_heads=hkv * 8,
+            num_kv_heads=hkv,
+            head_dim_qk=128,
+            head_dim_vo=128,
+            max_batch=batch,
+            max_q_per_req=1,
+            window_left=-1,
+            causal=True,
+            sm_count=188,
+        )
+        cfg = _tuning.TUNING.default_config(q_split, DEVICE)
+        assert (cfg.split_kv, cfg.max_splits, cfg.head_splits) == (True, exp_splits, 1)
+
+    # Once the split budget collapses to 1 with >= 64 KV-head work items
+    # (work >= 95 on 188-SM SM120; work >= 64 on 84-SM SM120), FP8 head_dim_vo <= 128
+    # switches to unsplit with hs=1, eliminating partial scratch and merge launches.
+    for dqk, dvo in ((64, 64), (128, 128), (192, 128)):
+        for batch, hkv, group, sms, dev in (
+            (48, 2, 8, 188, DEVICE),
+            (64, 2, 8, 188, DEVICE),
+            (64, 2, 1, 188, DEVICE),
+            (24, 4, 8, 188, DEVICE),
+            (32, 4, 8, 188, DEVICE),
+            (16, 8, 4, 188, DEVICE),
+            (32, 2, 8, 84, rtx_5080),
+        ):
+            q_unsplit = query(
+                kv_dtype="float8_e4m3fn",
+                num_q_heads=hkv * group,
+                num_kv_heads=hkv,
+                head_dim_qk=dqk,
+                head_dim_vo=dvo,
+                max_batch=batch,
+                max_q_per_req=1,
+                window_left=-1,
+                causal=True,
+                sm_count=sms,
+            )
+            cfg = _tuning.TUNING.default_config(q_unsplit, dev)
+            assert (cfg.split_kv, cfg.max_splits, cfg.head_splits) == (False, 1, 1)
+            _tuning.validate_config(q_unsplit, cfg, dev)
+            assert _preparation.scratch_specs(q_unsplit, cfg, dev) == ()
+            assert {c for _, c in _tuning.TUNING.choices(q_unsplit, dev)} == {cfg}
+            audit = {
+                c
+                for _, c in _tuning.TUNING.choices(
+                    replace(q_unsplit, autotune_effort="audit"), dev
+                )
+            }
+            assert cfg in audit
+            assert {c.split_kv for c in audit} == {False, True}
+
+            # SM121 always retains head_splits=1 and unsplit.
+            cfg_sm121 = _tuning.TUNING.default_config(
+                replace(q_unsplit, sm_count=48), gb10
+            )
+            assert (
+                cfg_sm121.split_kv,
+                cfg_sm121.max_splits,
+                cfg_sm121.head_splits,
+            ) == (False, 1, 1)
+
+    # Non-FP8 (BF16) and head_dim_vo > 128 keep split_kv=True on SM120.
+    for kv_dtype, dqk, dvo in (
+        ("bfloat16", 128, 128),
+        ("float8_e4m3fn", 256, 256),
+    ):
+        q_other = query(
+            kv_dtype=kv_dtype,
+            num_q_heads=16,
+            num_kv_heads=2,
+            head_dim_qk=dqk,
+            head_dim_vo=dvo,
+            max_batch=64,
+            max_q_per_req=1,
+            window_left=-1,
+            causal=True,
+            sm_count=188,
+        )
+        cfg_other = _tuning.TUNING.default_config(q_other, DEVICE)
+        assert cfg_other.split_kv is True
+
+    # Non-causal high-batch FP8 (head_dim_vo <= 128) decode uses hs=2 below 128 work
+    # items and hs=1 at >= 128, while BF16 and head_dim_vo=256 remain unchanged (hs=2).
+    q_nc_low = query(
+        kv_dtype="float8_e4m3fn",
+        num_q_heads=16,
+        num_kv_heads=2,
+        max_batch=32,
+        max_q_per_req=1,
+        window_left=-1,
+        causal=False,
+        sm_count=188,
+    )
+    assert _tuning.TUNING.default_config(q_nc_low, DEVICE).head_splits == 2
+    q_nc_high = replace(q_nc_low, max_batch=64)
+    assert _tuning.TUNING.default_config(q_nc_high, DEVICE).head_splits == 1
+
+    for kv_dtype, dqk, dvo in (
+        ("bfloat16", 128, 128),
+        ("float8_e4m3fn", 256, 256),
+        ("bfloat16", 256, 256),
+    ):
+        q_nc_other = replace(
+            q_nc_high, kv_dtype=kv_dtype, head_dim_qk=dqk, head_dim_vo=dvo
+        )
+        cfg_nc_other = _tuning.TUNING.default_config(q_nc_other, DEVICE)
+        assert (cfg_nc_other.split_kv, cfg_nc_other.head_splits) == (False, 2)

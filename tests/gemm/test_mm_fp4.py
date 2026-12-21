@@ -325,6 +325,41 @@ def _nvfp4_operands(m, n, k):
     return a, b, a_fp4, a_s, b_fp4, b_s, 1.0 / (g_in * g_w)
 
 
+@pytest.mark.parametrize("tile_m", [64, 128])
+def test_mm_fp4_b12x_sm12x_prefill_raster_cache(monkeypatch, tile_m):
+    # The compiled kernel has dynamic M, but a grouped raster cannot be
+    # reused for a tail. Exercise both orders with identical prefix rows.
+    device = torch.device("cuda")
+    cc = get_compute_capability(device)
+    if cc not in ((12, 0), (12, 1)) or not version_at_least(torch.version.cuda, "13.0"):
+        pytest.skip("Requires SM120 or SM121 and CUDA 13+")
+
+    from flashinfer.gemm import gemm_base
+
+    cache = {}
+    monkeypatch.setattr(gemm_base, "_B12X_MM_FP4_KERNEL_CACHE", cache)
+    runner = gemm_base._b12x_gemm_fp4_runner(*cc, True, torch.bfloat16, True)
+    n, k = 4096, 12288
+    # Exercise both orders even when 4K rows fit in the GPU's L2.
+    m = 24576 if cc == (12, 0) else 4096
+    _, _, a, sa, b, sb, alpha = _nvfp4_operands(m + 1, n, k)
+    tactic = ((tile_m, 128), (1, 1), False, False, "sm120", None)
+
+    def run(rows):
+        out = torch.full((rows, n), torch.nan, dtype=torch.bfloat16, device="cuda")
+        inputs = [a[:rows], b.T, sa, sb.T, alpha, None, out, None, None, None]
+        runner.forward(inputs, tactic=tactic)
+        assert torch.isfinite(out).all()
+        return out
+
+    grouped = run(m)
+    tail = run(m + 1)
+    assert len(cache) == 2
+    assert torch.equal(grouped, tail[:m])
+    assert torch.equal(run(m), grouped)
+    assert len(cache) == 2
+
+
 def test_mm_fp4_b12x_short_k_multi_wave():
     # One K tile and more work tiles than SMs stress the epilogue smem
     # handoff between a persistent CTA's work tiles, a regime the

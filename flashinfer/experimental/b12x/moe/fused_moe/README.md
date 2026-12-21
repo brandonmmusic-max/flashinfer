@@ -97,7 +97,17 @@ expert for NVFP4 W4A4 and packed W4A16, and from 8 tokens through 32 routed
 rows per expert for noncompact MXFP4 W4A8. These density limits use total routed
 rows divided by the declared expert count. NVFP4 switches to M32 at 12 rows
 per expert and eligible materialized M128 at 48; noncompact MXFP4 uses M32
-from 16 rows per expert and retains its dense M64 crossover. These are untuned
+from 16 rows per expert and retains its dense M64 crossover. For SM120 MXFP4
+W4A8 `dynamic` `M64`/`M128` prefill above 32 routed rows per expert
+(`num_tokens < 3072`) across both compact-N64 and noncompact layouts, small
+expert tables (`num_experts <= 128`) whose total expanded UE8M0 scale-plane
+footprint fits within 48 MiB default to expanded CSF scales so avoiding
+repeated inline CSF unpacking inside the MMA loop outweighs per-call expansion
+while keeping the expanded planes L2-resident. Larger expert tables
+(`num_experts >= 129`) and wider `num_experts <= 128` shapes whose expanded
+scale planes exceed 48 MiB (for example `E=128, H=6144, I=768` at 54 MiB)
+retain inline CSF up to `dynamic_tile_m * num_experts` until the 3072-token
+full-inline suppression threshold. These are untuned
 defaults; autotuning retains both supported scale choices, including compact
 N64 inline candidates. On SM121, untuned packed NVFP4 `m8` W4A16 decode defaults
 to `w4a16_small_m_occupancy=2` with `csf_inline_scales=True` for NVFP4+CSF
@@ -130,9 +140,14 @@ defaults select `csf_inline_scales=True` for: W4A16 A4 prefill (retaining
 through `32 * num_experts` routed rows from `num_tokens >= 33` (NVFP4) or
 `num_tokens >= 16` (MXFP4 `fp4_e8m0_k32`); `micro` `nvfp4_decode_tc` with
 `intermediate_size >= 1024` and `hidden_size >= 7168` (`num_tokens >= 1`) or
-`hidden_size >= 6144` (`num_tokens >= 8`); and `dynamic` NVFP4 and non-compact
+`hidden_size >= 6144` (`num_tokens >= 8`); `dynamic` NVFP4 and non-compact
 BF16 `w4a8_mx` for `num_tokens >= 8`, `dynamic_tile_m in {16, 32}`, and
-`routed_rows <= dynamic_tile_m * num_experts`. On SM121 `dynamic` NVFP4 grouped
+`routed_rows <= dynamic_tile_m * num_experts`; and `dynamic` `w4a8_mx` M128
+(`silu`/`situ`, BF16 and prequantized MXFP8) for `num_tokens >= 8` and
+`routed_rows <= 128 * num_experts`. When `w4a8_mx` routing density exceeds one
+expert tile (`routed_rows > dynamic_tile_m * num_experts`) at
+`num_tokens >= 3072`, eligible SM121 plans enable `csf_inline_phase2=True`
+instead of full inline scales. On SM121 `dynamic` NVFP4 grouped
 token-layout non-deterministic queries without an explicit `dynamic_tile_mn`
 control, `dynamic_tile_m=16` is promoted to `32` (`route_planner="internal"`)
 for `8 * num_experts <= routed_rows <= 32 * num_experts` when the promoted
@@ -141,22 +156,28 @@ presence-routed capacities with `64 <= routes <= min(num_experts // 2, 192)`
 default to `direct_routes=True` (with `bitmap_routes=False`) on both SM120 and
 SM121, which also enables fused route packing (`csf_route_pack`) on packed
 W4A16 plans with `csf_inline_scales=False`; SM120 keeps `groups_per_task=8` and
-`shared_exceptions=False`. On SM121, four-bit (NVFP4) scale plane pairs
+`shared_exceptions=False`. On SM121, direct-route 1-bit (MXFP4) scale plane
+pairs default to `groups_per_task=16` while 4-bit (NVFP4) and non-direct
+schedules retain `groups_per_task=8`, and four-bit (NVFP4) scale plane pairs
 additionally enable shared-memory exception staging (`shared_exceptions=True`)
 when the active expanded scale output footprint (`min(routes, num_experts)`
 experts) is at most 24 MiB.
-For eligible non-CSF `w4a8_mx` (`fp4_e8m0_k32`) plans on SM121 (see
-`_sm121_w4a8_mx_default_config` in `_tuning.py` for the full guard predicate),
-untuned defaults select grouped `dynamic` `dynamic_tile_m=128` for gated
-(`silu`, `situ`) non-compact BF16 decode (`1 <= num_tokens <= 4`,
-`intermediate_size >= 256`, `hidden_size >= 1024`), gated non-compact prefill
-(`num_tokens >= 128`, `routed_rows >= 12 * num_experts`, `hidden_size >= 1024`,
-capped at `num_tokens <= 2048` for `num_experts == 256, intermediate_size == 1024, silu`),
-gated compact-N64 prefill (`intermediate_size % 128 == 64`, `num_tokens > 128`,
+For eligible `w4a8_mx` (`fp4_e8m0_k32`) plans on SM121 (see
+`_sm121_w4a8_mx_default_config` in `_tuning.py` for the full guard predicate;
+CSF-weighted `silu`/`situ` plans join the M128 prefill promotion at
+`num_tokens >= 1024`, while `< 1024` tokens and `clamped_relu2` CSF plans
+retain their prior defaults), untuned defaults select grouped `dynamic`
+`dynamic_tile_m=128` for gated (`silu`, `situ`) non-compact BF16 decode
+(`1 <= num_tokens <= 4`, `intermediate_size >= 256`, `hidden_size >= 1024`),
+gated non-compact prefill (`num_tokens >= 128`, `routed_rows >= 12 * num_experts`,
+`hidden_size >= 1024`, capped at `num_tokens <= 2048` for
+`num_experts == 256, intermediate_size == 1024, silu`), gated compact-N64
+prefill (`intermediate_size % 128 == 64`, `num_tokens > 128`,
 `routed_rows >= 8 * num_experts`, `hidden_size >= 1024`), and ungated
 `clamped_relu2` prefill (`num_tokens >= 128`, `routed_rows > 16 * num_experts`,
 `hidden_size >= 768`, `intermediate_size >= 128`), keeping `micro`, `M16`,
-`M32`, and `M64` reachable in `TUNING.choices`.
+`M32`, and `M64` reachable in `TUNING.choices` (with `micro` pruned by the
+`M >= 512` default-effort guard and retained under `effort="audit"`).
 For eligible non-CSF BF16 `clamped_relu2` `w4a8_mx` (`fp4_e8m0_k32`) decode
 plans on SM121 with `hidden_size >= 768` (`hidden_size % 256 == 0`) and
 `intermediate_size % 128 == 0` (see `_sm121_clamped_relu2_default_config` in
@@ -182,12 +203,20 @@ shards, large-batch M32 plans above `16 * num_experts`, non-SM121 devices, and
 M16/M32 inline candidates at routing densities above one tile per expert are
 searched only at `B12X_AUTOTUNE_EFFORT=audit`; the default effort omits them.
 Resident-grid caps race a power-of-two ladder plus half, three-quarter,
-seven-eighth and full rungs up to the cooperative residency bound. The
-default effort omits caps below a quarter of the SMs, and on the compact W4A8
-path it races the micro kernel only up to 16 tokens and the dynamic kernel only
-from 8 tokens; the audit races every rung and both kernels. `off` selects the
-heuristic configuration. Effort is captured in the tuning query and does not affect
-compiled program identities. Compact MXFP4 W4A8
+seven-eighth and full rungs up to the cooperative residency bound (including
+`(sm_count + 1) // 2` on the two-CTA/SM repacked W4A8 decode ladder). On SM121,
+untuned repacked non-`packed_m32` M16/M32 decode defaults to
+`max_active_clusters=(sm_count + 1) // 2` for `(E=256, K=6144, N=1024,
+24 <= routed_rows <= 48)`, and compact W4A8 micro defaults use SM-relative
+ladder rungs that remain valid across SM counts. The default effort omits caps
+below a quarter of the ladder maximum, restricts small-SM (`sm_count <= 64`,
+`num_tokens <= 8`) compact W4A8 micro searches to exact-divisor and wave-aligned
+SM-relative rungs, omits `micro` candidates for `w4a8_mx` launches at
+`num_tokens >= 512`, and applies SM120 wide-M (`num_tokens >= 3072`) CSF prefill
+pruning only when `sm_count >= 128`. The audit effort lifts these efficiency
+predicates, races every rung, and retains capability-legal candidates. `off`
+selects the heuristic configuration. Effort is captured in the tuning query and
+does not affect compiled program identities. Compact MXFP4 W4A8
 retains reconstructed K128 scale words across both K64 pipeline steps.
 
 Packed FP4 W4A16 execution searches FC1/FC2 tile pairs, route-block sizes,

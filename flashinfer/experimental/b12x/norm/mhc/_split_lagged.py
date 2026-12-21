@@ -45,11 +45,13 @@ from b12x._lib.intrinsics.memory import (
     ld_global_cg_v4_u32,
     ld_global_v4_u32,
     shared_ptr_to_u32,
+    st_global_u32,
     st_global_v2_u32,
     st_global_v4_u32,
     u32_as_f32,
 )
 from b12x._lib.intrinsics.mma import tf32_mma_m16n8k8_f32
+from b12x._lib.intrinsics.mxfp8_scale import fill_scale_mma_mtail_127
 from b12x._lib.intrinsics.packed import f32_to_raw_bits, f32_to_tf32_bits
 from b12x._lib.intrinsics.sync import st_release_gpu_u32
 from b12x._lib.program_cache import program_cache
@@ -94,14 +96,17 @@ from ._kernels import (
 SPLIT_LAGGED_MAX_TOKENS = 4096
 SPLIT_LAGGED_FUSED_MAX_TOKENS = 8
 MHC_SPLIT_LAGGED_SUPPORTS_FUSED_M18 = True
+MHC_CLUSTER_AR_SUPPORTS_MXFP8_DENSE = True
 SPLIT_LAGGED_HIDDEN_SIZES = (4096, 5120, 7168)
 CLUSTER_AR_MHC_MAX_TOKENS = 4096
 _CLUSTER_AR_MHC_MAX_ROW_BLOCKS = 128
 CLUSTER_AR_MHC_ONESHOT_MAX_TOKENS = 1
+_CLUSTER_AR_MHC_CLUSTER4_MAX_TOKENS = 4
 _MAX_CLUSTER_ALLREDUCE_SIZE = 4
 CLUSTER_AR_MHC_WORLD_SIZES = (2, 3, 4, 6, 8)
 CLUSTER_AR_MHC_CLUSTER_SIZES = (1, 2, 4, 8)
 _CLUSTER_AR_MHC_TRANSPORTS = ("oneshot", "rsag")
+_CLUSTER_AR_POST_Y_NORM_SPEC_VERSION = 10
 _PARTIAL_STRIDE = 32
 
 
@@ -117,7 +122,11 @@ def cluster_allreduce_cluster_size(tokens: int) -> int:
     barriers and keeps every warp full-width (32 lanes = 512B coalesced PCIe TLP
     bursts) for ``M >= 5``.
     """
-    return _MAX_CLUSTER_ALLREDUCE_SIZE if int(tokens) <= 4 else 1
+    return (
+        _MAX_CLUSTER_ALLREDUCE_SIZE
+        if int(tokens) <= _CLUSTER_AR_MHC_CLUSTER4_MAX_TOKENS
+        else 1
+    )
 
 
 def _is_legal_cluster_allreduce_size(packs: int, cluster_size: int) -> bool:
@@ -620,7 +629,8 @@ class ClusterMhcPostYNorm:
         self.use_pdl = bool(use_pdl)
         self.early_pdl = bool(early_pdl)
         self.groups_k = self.hidden // 32
-        self.mma_tile_m_stride = ((self.groups_k + 3) // 4) * 512
+        self.k_tiles = (self.groups_k + 3) // 4
+        self.mma_tile_m_stride = self.k_tiles * 512
 
     @cute.jit
     def __call__(
@@ -979,14 +989,12 @@ class ClusterMhcPostYNorm:
             # Uniform across all 32 lanes in every warp (zero warp divergence!)
             max_abs = fmax_f32(max_abs, cute.arch.shuffle_sync_bfly(max_abs, offset=1))
             max_abs = fmax_f32(max_abs, cute.arch.shuffle_sync_bfly(max_abs, offset=2))
+            if const_expr(self.min_amax > 0.0):
+                max_abs = fmax_f32(max_abs, Float32(self.min_amax))
+            _, scale_byte = pow2_ceil_ue8m0(max_abs * Float32(1.0 / FLOAT8_E4M3_MAX))
+            if max_abs == Float32(0.0):
+                scale_byte = Uint32(127)
             if active:
-                if const_expr(self.min_amax > 0.0):
-                    max_abs = fmax_f32(max_abs, Float32(self.min_amax))
-                _, scale_byte = pow2_ceil_ue8m0(
-                    max_abs * Float32(1.0 / FLOAT8_E4M3_MAX)
-                )
-                if max_abs == Float32(0.0):
-                    scale_byte = Uint32(127)
                 inv_sc = ue8m0_to_output_scale(scale_byte)
                 word_base = Int64(row) * Int64(self.hidden // 4) + Int64(pack * 2)
                 w_lo = cvt_f32x4_to_e4m3x4(
@@ -1002,27 +1010,91 @@ class ClusterMhcPostYNorm:
                     vals_f[7] * inv_sc,
                 )
                 st_global_v2_u32(get_ptr_as_int64(a_values_u32, word_base), w_lo, w_hi)
-                if (lane & Int32(3)) == Int32(0):
-                    group = pack >> Int32(2)
-                    scale_u8 = scale_byte.to(Uint8)
-                    if const_expr(self.emit_scale_rows):
-                        a_scales[Int64(row) * Int64(self.groups_k) + Int64(group)] = (
-                            scale_u8
+            if const_expr(self.emit_scale_rows or self.emit_mxfp8_dense):
+                if const_expr(self.packs_per_cta % 16 == 0 and self.groups_k % 4 == 0):
+                    half_lane0 = (Int32(lane) >> Int32(4)) << Int32(4)
+                    sb0 = scale_byte & Uint32(0xFF)
+                    sb1 = cute.arch.shuffle_sync(sb0, half_lane0 + Int32(4))
+                    sb2 = cute.arch.shuffle_sync(sb0, half_lane0 + Int32(8))
+                    sb3 = cute.arch.shuffle_sync(sb0, half_lane0 + Int32(12))
+                    if active and (Int32(lane) & Int32(15)) == Int32(0):
+                        packed_sf = (
+                            sb0
+                            | (sb1 << Uint32(8))
+                            | (sb2 << Uint32(16))
+                            | (sb3 << Uint32(24))
                         )
-                    if const_expr(self.emit_mxfp8_dense):
-                        mma_r32 = row % Int32(32)
-                        mma_r4 = (row // Int32(32)) % Int32(4)
-                        mma_tm = row // Int32(128)
-                        mma_k4 = group % Int32(4)
-                        mma_tk = group // Int32(4)
-                        scale_mma_offset = (
-                            mma_r32 * Int32(16)
-                            + mma_r4 * Int32(4)
-                            + mma_tm * Int32(self.mma_tile_m_stride)
-                            + mma_k4
-                            + mma_tk * Int32(512)
-                        )
-                        a_scales_mma[Int64(scale_mma_offset)] = scale_u8
+                        group0 = Int32(pack) >> Int32(2)
+                        if const_expr(self.emit_scale_rows):
+                            st_global_u32(
+                                get_ptr_as_int64(
+                                    a_scales,
+                                    Int64(row) * Int64(self.groups_k) + Int64(group0),
+                                ),
+                                packed_sf,
+                            )
+                        if const_expr(self.emit_mxfp8_dense):
+                            mma_r32 = Int32(row) % Int32(32)
+                            mma_r4 = (Int32(row) // Int32(32)) % Int32(4)
+                            mma_tm = Int32(row) // Int32(128)
+                            mma_tk = group0 >> Int32(2)
+                            scale_mma_offset = (
+                                mma_r32 * Int32(16)
+                                + mma_r4 * Int32(4)
+                                + mma_tm * Int32(self.mma_tile_m_stride)
+                                + mma_tk * Int32(512)
+                            )
+                            st_global_u32(
+                                get_ptr_as_int64(a_scales_mma, Int64(scale_mma_offset)),
+                                packed_sf,
+                            )
+                else:
+                    if active and (Int32(lane) & Int32(3)) == Int32(0):
+                        group = Int32(pack) >> Int32(2)
+                        scale_u8 = scale_byte.to(Uint8)
+                        if const_expr(self.emit_scale_rows):
+                            a_scales[
+                                Int64(row) * Int64(self.groups_k) + Int64(group)
+                            ] = scale_u8
+                        if const_expr(self.emit_mxfp8_dense):
+                            mma_r32 = Int32(row) % Int32(32)
+                            mma_r4 = (Int32(row) // Int32(32)) % Int32(4)
+                            mma_tm = Int32(row) // Int32(128)
+                            mma_k4 = group % Int32(4)
+                            mma_tk = group // Int32(4)
+                            scale_mma_offset = (
+                                mma_r32 * Int32(16)
+                                + mma_r4 * Int32(4)
+                                + mma_tm * Int32(self.mma_tile_m_stride)
+                                + mma_k4
+                                + mma_tk * Int32(512)
+                            )
+                            a_scales_mma[Int64(scale_mma_offset)] = scale_u8
+                            if const_expr(self.groups_k % 4 != 0):
+                                if group == Int32(self.groups_k - 1):
+                                    for pad_k4 in cutlass.range_constexpr(
+                                        self.groups_k % 4, 4
+                                    ):
+                                        pad_offset = (
+                                            mma_r32 * Int32(16)
+                                            + mma_r4 * Int32(4)
+                                            + mma_tm * Int32(self.mma_tile_m_stride)
+                                            + Int32(pad_k4)
+                                            + mma_tk * Int32(512)
+                                        )
+                                        a_scales_mma[Int64(pad_offset)] = Uint8(127)
+
+        if const_expr(self.emit_mxfp8_dense):
+            gdim_x, gdim_y, _ = cute.arch.grid_dim()
+            fill_scale_mma_mtail_127(
+                get_ptr_as_int64(a_scales_mma, Int64(0)),
+                Int32(gdim_y),
+                Int32(self.k_tiles),
+                Int32(row) * Int32(gdim_x) + Int32(c_rank),
+                Int32(gdim_x) * Int32(gdim_y),
+                Int32(tid),
+                Int32(self.threads),
+            )
 
         if const_expr(self.cluster_size > 1):
             # Hold shared memory until every CTA in the cluster has read cta_sq
@@ -1655,8 +1727,222 @@ class ReadOnlyFnPartial:
             cute.arch.griddepcontrol_launch_dependents()
 
 
+@cute.jit
+def _sinkhorn_4x4_lane0(
+    row_idx: Int32,
+    lane: Int32,
+    value: Float32,
+    inv: Float32,
+    scale: cute.Tensor,
+    bias: cute.Tensor,
+    comb: cute.Tensor,
+    hc_eps: Float32,
+    sinkhorn_iters: cutlass.Constexpr,
+) -> None:
+    """Gather the 4x4 matrix into lane 0 registers via uniform warp shuffles
+    and run Sinkhorn without warp-shuffle dependencies across iterations.
+    Pairwise tree sums match warp butterfly reduction bit-for-bit.
+    """
+    m00 = Float32(cute.arch.shuffle_sync(value, Int32(9)))
+    m01 = Float32(cute.arch.shuffle_sync(value, Int32(10)))
+    m02 = Float32(cute.arch.shuffle_sync(value, Int32(11)))
+    m03 = Float32(cute.arch.shuffle_sync(value, Int32(12)))
+    m10 = Float32(cute.arch.shuffle_sync(value, Int32(13)))
+    m11 = Float32(cute.arch.shuffle_sync(value, Int32(14)))
+    m12 = Float32(cute.arch.shuffle_sync(value, Int32(15)))
+    m13 = Float32(cute.arch.shuffle_sync(value, Int32(16)))
+    m20 = Float32(cute.arch.shuffle_sync(value, Int32(17)))
+    m21 = Float32(cute.arch.shuffle_sync(value, Int32(18)))
+    m22 = Float32(cute.arch.shuffle_sync(value, Int32(19)))
+    m23 = Float32(cute.arch.shuffle_sync(value, Int32(20)))
+    m30 = Float32(cute.arch.shuffle_sync(value, Int32(21)))
+    m31 = Float32(cute.arch.shuffle_sync(value, Int32(22)))
+    m32 = Float32(cute.arch.shuffle_sync(value, Int32(23)))
+    m33 = Float32(cute.arch.shuffle_sync(value, Int32(24)))
+    if lane == Int32(0):
+        sc2 = Float32(scale[2])
+        eps = hc_eps
+        m00 = m00 * inv * sc2 + Float32(bias[8])
+        m01 = m01 * inv * sc2 + Float32(bias[9])
+        m02 = m02 * inv * sc2 + Float32(bias[10])
+        m03 = m03 * inv * sc2 + Float32(bias[11])
+        m10 = m10 * inv * sc2 + Float32(bias[12])
+        m11 = m11 * inv * sc2 + Float32(bias[13])
+        m12 = m12 * inv * sc2 + Float32(bias[14])
+        m13 = m13 * inv * sc2 + Float32(bias[15])
+        m20 = m20 * inv * sc2 + Float32(bias[16])
+        m21 = m21 * inv * sc2 + Float32(bias[17])
+        m22 = m22 * inv * sc2 + Float32(bias[18])
+        m23 = m23 * inv * sc2 + Float32(bias[19])
+        m30 = m30 * inv * sc2 + Float32(bias[20])
+        m31 = m31 * inv * sc2 + Float32(bias[21])
+        m32 = m32 * inv * sc2 + Float32(bias[22])
+        m33 = m33 * inv * sc2 + Float32(bias[23])
+
+        rm0 = fmax_f32(fmax_f32(m00, m01), fmax_f32(m02, m03))
+        rm1 = fmax_f32(fmax_f32(m10, m11), fmax_f32(m12, m13))
+        rm2 = fmax_f32(fmax_f32(m20, m21), fmax_f32(m22, m23))
+        rm3 = fmax_f32(fmax_f32(m30, m31), fmax_f32(m32, m33))
+
+        m00 = cute.math.exp(m00 - rm0, fastmath=True)
+        m01 = cute.math.exp(m01 - rm0, fastmath=True)
+        m02 = cute.math.exp(m02 - rm0, fastmath=True)
+        m03 = cute.math.exp(m03 - rm0, fastmath=True)
+        m10 = cute.math.exp(m10 - rm1, fastmath=True)
+        m11 = cute.math.exp(m11 - rm1, fastmath=True)
+        m12 = cute.math.exp(m12 - rm1, fastmath=True)
+        m13 = cute.math.exp(m13 - rm1, fastmath=True)
+        m20 = cute.math.exp(m20 - rm2, fastmath=True)
+        m21 = cute.math.exp(m21 - rm2, fastmath=True)
+        m22 = cute.math.exp(m22 - rm2, fastmath=True)
+        m23 = cute.math.exp(m23 - rm2, fastmath=True)
+        m30 = cute.math.exp(m30 - rm3, fastmath=True)
+        m31 = cute.math.exp(m31 - rm3, fastmath=True)
+        m32 = cute.math.exp(m32 - rm3, fastmath=True)
+        m33 = cute.math.exp(m33 - rm3, fastmath=True)
+
+        r0 = cute.arch.rcp_approx((m00 + m01) + (m02 + m03))
+        r1 = cute.arch.rcp_approx((m10 + m11) + (m12 + m13))
+        r2 = cute.arch.rcp_approx((m20 + m21) + (m22 + m23))
+        r3 = cute.arch.rcp_approx((m30 + m31) + (m32 + m33))
+        m00 = m00 * r0 + eps
+        m01 = m01 * r0 + eps
+        m02 = m02 * r0 + eps
+        m03 = m03 * r0 + eps
+        m10 = m10 * r1 + eps
+        m11 = m11 * r1 + eps
+        m12 = m12 * r1 + eps
+        m13 = m13 * r1 + eps
+        m20 = m20 * r2 + eps
+        m21 = m21 * r2 + eps
+        m22 = m22 * r2 + eps
+        m23 = m23 * r2 + eps
+        m30 = m30 * r3 + eps
+        m31 = m31 * r3 + eps
+        m32 = m32 * r3 + eps
+        m33 = m33 * r3 + eps
+
+        c0 = cute.arch.rcp_approx(((m00 + m10) + (m20 + m30)) + eps)
+        c1 = cute.arch.rcp_approx(((m01 + m11) + (m21 + m31)) + eps)
+        c2 = cute.arch.rcp_approx(((m02 + m12) + (m22 + m32)) + eps)
+        c3 = cute.arch.rcp_approx(((m03 + m13) + (m23 + m33)) + eps)
+        m00 *= c0
+        m10 *= c0
+        m20 *= c0
+        m30 *= c0
+        m01 *= c1
+        m11 *= c1
+        m21 *= c1
+        m31 *= c1
+        m02 *= c2
+        m12 *= c2
+        m22 *= c2
+        m32 *= c2
+        m03 *= c3
+        m13 *= c3
+        m23 *= c3
+        m33 *= c3
+
+        for _ in cutlass.range_constexpr(sinkhorn_iters - 1):
+            r0 = cute.arch.rcp_approx(((m00 + m01) + (m02 + m03)) + eps)
+            r1 = cute.arch.rcp_approx(((m10 + m11) + (m12 + m13)) + eps)
+            r2 = cute.arch.rcp_approx(((m20 + m21) + (m22 + m23)) + eps)
+            r3 = cute.arch.rcp_approx(((m30 + m31) + (m32 + m33)) + eps)
+            m00 *= r0
+            m01 *= r0
+            m02 *= r0
+            m03 *= r0
+            m10 *= r1
+            m11 *= r1
+            m12 *= r1
+            m13 *= r1
+            m20 *= r2
+            m21 *= r2
+            m22 *= r2
+            m23 *= r2
+            m30 *= r3
+            m31 *= r3
+            m32 *= r3
+            m33 *= r3
+
+            c0 = cute.arch.rcp_approx(((m00 + m10) + (m20 + m30)) + eps)
+            c1 = cute.arch.rcp_approx(((m01 + m11) + (m21 + m31)) + eps)
+            c2 = cute.arch.rcp_approx(((m02 + m12) + (m22 + m32)) + eps)
+            c3 = cute.arch.rcp_approx(((m03 + m13) + (m23 + m33)) + eps)
+            m00 *= c0
+            m10 *= c0
+            m20 *= c0
+            m30 *= c0
+            m01 *= c1
+            m11 *= c1
+            m21 *= c1
+            m31 *= c1
+            m02 *= c2
+            m12 *= c2
+            m22 *= c2
+            m32 *= c2
+            m03 *= c3
+            m13 *= c3
+            m23 *= c3
+            m33 *= c3
+
+        cbase = Int64(row_idx) * Int64(16)
+        comb[cbase + Int64(0)] = m00
+        comb[cbase + Int64(1)] = m01
+        comb[cbase + Int64(2)] = m02
+        comb[cbase + Int64(3)] = m03
+        comb[cbase + Int64(4)] = m10
+        comb[cbase + Int64(5)] = m11
+        comb[cbase + Int64(6)] = m12
+        comb[cbase + Int64(7)] = m13
+        comb[cbase + Int64(8)] = m20
+        comb[cbase + Int64(9)] = m21
+        comb[cbase + Int64(10)] = m22
+        comb[cbase + Int64(11)] = m23
+        comb[cbase + Int64(12)] = m30
+        comb[cbase + Int64(13)] = m31
+        comb[cbase + Int64(14)] = m32
+        comb[cbase + Int64(15)] = m33
+
+
+@cute.jit
+def _sinkhorn_4x4_warp_parallel(
+    row_idx: Int32,
+    lane: Int32,
+    value: Float32,
+    inv: Float32,
+    scale: cute.Tensor,
+    bias: cute.Tensor,
+    comb: cute.Tensor,
+    hc_eps: Float32,
+    sinkhorn_iters: cutlass.Constexpr,
+) -> None:
+    """16-lane warp-parallel 4x4 Sinkhorn.
+
+    Avoids scalar SFU contention whenever more than 4 Sinkhorn warps execute
+    concurrently per SM (ReadOnlyFnFusedM18 at M=5..8 and wide-M _SplitFinalize
+    with num_warps < 16).
+    """
+    cvalue = Float32(cute.arch.shuffle_sync(value, lane + Int32(9)))
+    if lane < Int32(16):
+        cvalue = cvalue * inv * Float32(scale[2]) + Float32(bias[lane + Int32(8)])
+    rowmax = _warp_quad_allreduce_max(cvalue)
+    cvalue = cute.math.exp(cvalue - rowmax, fastmath=True)
+    rowsum = _warp_quad_allreduce_sum(cvalue)
+    cvalue = cvalue * cute.arch.rcp_approx(rowsum) + hc_eps
+    colsum = _warp_column4_allreduce_sum(cvalue) + hc_eps
+    cvalue = cvalue * cute.arch.rcp_approx(colsum)
+    for _ in cutlass.range_constexpr(sinkhorn_iters - 1):
+        rowsum = _warp_quad_allreduce_sum(cvalue) + hc_eps
+        cvalue = cvalue * cute.arch.rcp_approx(rowsum)
+        colsum = _warp_column4_allreduce_sum(cvalue) + hc_eps
+        cvalue = cvalue * cute.arch.rcp_approx(colsum)
+    if lane < Int32(16):
+        comb[Int64(row_idx) * Int64(16) + Int64(lane)] = cvalue
+
+
 class _SplitFinalize:
-    """Reduce split-K partials and run register-only 4x4 Sinkhorn to produce (pre_out, post_out, comb_out)."""
+    """Reduce split-K partials and run 4x4 Sinkhorn to produce (pre_out, post_out, comb_out)."""
 
     def __init__(
         self,
@@ -1669,6 +1955,7 @@ class _SplitFinalize:
         use_pdl: bool = True,
         num_splits: int | None = None,
         has_done_flag: bool = False,
+        use_lane0_sinkhorn: bool | None = None,
     ):
         self.hidden = int(hidden)
         self.rms_eps = float(rms_eps)
@@ -1688,6 +1975,17 @@ class _SplitFinalize:
                 self.num_warps = candidate_warps
                 break
         self.splits_per_warp = self.splits // self.num_warps
+        # Lane-0 register Sinkhorn avoids warp-shuffle stalls when at most 4
+        # Sinkhorn warps can co-reside per SM (num_warps >= 16 caps residency
+        # at 1536 // 512 = 3 CTAs/SM). Smaller CTA blocks (e.g. num_warps == 8
+        # on 48-SM GPUs) can co-reside up to 6 CTAs/SM and become SFU-bound at
+        # large M, so they default to 16-lane warp-parallel Sinkhorn unless the
+        # caller bounds M (such as raw_finalize_m8 for M <= 8).
+        self.use_lane0_sinkhorn = (
+            self.num_warps >= 16
+            if use_lane0_sinkhorn is None
+            else bool(use_lane0_sinkhorn)
+        )
 
     @cute.jit
     def __call__(
@@ -1769,7 +2067,6 @@ class _SplitFinalize:
             )
             prevalue = Float32(cute.arch.shuffle_sync(value, lane + 1))
             postvalue = Float32(cute.arch.shuffle_sync(value, lane + 5))
-            cvalue = Float32(cute.arch.shuffle_sync(value, lane + 9))
             if lane < 4:
                 pre[Int64(row) * Int64(4) + Int64(lane)] = Float32(1) / (
                     Float32(1)
@@ -1788,21 +2085,30 @@ class _SplitFinalize:
                         fastmath=True,
                     )
                 )
-            if lane < 16:
-                cvalue = cvalue * inv * Float32(scale[2]) + Float32(bias[lane + 8])
-            rowmax = _warp_quad_allreduce_max(cvalue)
-            cvalue = cute.math.exp(cvalue - rowmax, fastmath=True)
-            rowsum = _warp_quad_allreduce_sum(cvalue)
-            cvalue = cvalue * cute.arch.rcp_approx(rowsum) + Float32(self.hc_eps)
-            colsum = _warp_column4_allreduce_sum(cvalue) + Float32(self.hc_eps)
-            cvalue *= cute.arch.rcp_approx(colsum)
-            for _ in cutlass.range_constexpr(self.sinkhorn_iters - 1):
-                rowsum = _warp_quad_allreduce_sum(cvalue) + Float32(self.hc_eps)
-                cvalue *= cute.arch.rcp_approx(rowsum)
-                colsum = _warp_column4_allreduce_sum(cvalue) + Float32(self.hc_eps)
-                cvalue *= cute.arch.rcp_approx(colsum)
-            if lane < 16:
-                comb[Int64(row) * Int64(16) + Int64(lane)] = cvalue
+            if cutlass.const_expr(self.use_lane0_sinkhorn):
+                _sinkhorn_4x4_lane0(
+                    row,
+                    lane,
+                    value,
+                    inv,
+                    scale,
+                    bias,
+                    comb,
+                    Float32(self.hc_eps),
+                    self.sinkhorn_iters,
+                )
+            else:
+                _sinkhorn_4x4_warp_parallel(
+                    row,
+                    lane,
+                    value,
+                    inv,
+                    scale,
+                    bias,
+                    comb,
+                    Float32(self.hc_eps),
+                    self.sinkhorn_iters,
+                )
         if cutlass.const_expr(self.has_done_flag):
             cute.arch.sync_threads()
             if tid == Int32(0):
@@ -1832,9 +2138,9 @@ class ReadOnlyFnFusedM18:
        atomic on caller-owned ``arrive_counter`` (reset to 0 by the last CTA for
        CUDA-graph replay safety), reduces partials via 4-way unrolled L2-coherent
        ``ld.global.cg.f32`` (cooperatively across 8 warps when ``tokens == 1``,
-       or 1 warp per token in parallel for ``2 <= tokens <= 8``), runs 16-lane
-       warp-parallel 4x4 Sinkhorn matching ``_SplitFinalize``, and releases SM120
-       PDL dependents.
+       or 1 warp per token in parallel for ``2 <= tokens <= 8``), runs 4x4 Sinkhorn
+       (lane-0 register for ``M <= 4``, 16-lane warp-parallel for ``5 <= M <= 8``)
+       matching ``_SplitFinalize``, and releases SM120 PDL dependents.
 
     PDL precondition for ``use_pdl=True, wait_pdl=False``:
     ``wait_pdl=False`` keeps ``use_pdl=True`` on launch while omitting
@@ -2183,7 +2489,14 @@ class ReadOnlyFnFusedM18:
                         for w in cutlass.range_constexpr(8):
                             value += half_sum[w, lane]
                     self._finalize_row_warp(
-                        Int32(0), lane, value, scale, bias, pre, post, comb
+                        Int32(0),
+                        lane,
+                        value,
+                        scale,
+                        bias,
+                        pre,
+                        post,
+                        comb,
                     )
             else:
                 # 1 warp per token in parallel across all 8 warps (4-way pipelined L2 loads).
@@ -2233,7 +2546,15 @@ class ReadOnlyFnFusedM18:
                                     partials_base + idx * Int64(4)
                                 )
                     self._finalize_row_warp(
-                        warp, lane, value, scale, bias, pre, post, comb
+                        warp,
+                        lane,
+                        value,
+                        scale,
+                        bias,
+                        pre,
+                        post,
+                        comb,
+                        tokens=tokens,
                     )
             if cutlass.const_expr(self.has_done_flag):
                 cute.arch.sync_threads()
@@ -2242,6 +2563,52 @@ class ReadOnlyFnFusedM18:
             if const_expr(self.use_pdl and self.wait_pdl):
                 cute.arch.sync_threads()
                 cute.arch.griddepcontrol_launch_dependents()
+
+    @cute.jit
+    def _sinkhorn_lane0(
+        self,
+        row_fin: Int32,
+        lane: Int32,
+        value: Float32,
+        inv: Float32,
+        scale: cute.Tensor,
+        bias: cute.Tensor,
+        comb: cute.Tensor,
+    ):
+        _sinkhorn_4x4_lane0(
+            row_fin,
+            lane,
+            value,
+            inv,
+            scale,
+            bias,
+            comb,
+            Float32(self.hc_eps),
+            self.sinkhorn_iters,
+        )
+
+    @cute.jit
+    def _sinkhorn_warp_parallel(
+        self,
+        row_fin: Int32,
+        lane: Int32,
+        value: Float32,
+        inv: Float32,
+        scale: cute.Tensor,
+        bias: cute.Tensor,
+        comb: cute.Tensor,
+    ):
+        _sinkhorn_4x4_warp_parallel(
+            row_fin,
+            lane,
+            value,
+            inv,
+            scale,
+            bias,
+            comb,
+            Float32(self.hc_eps),
+            self.sinkhorn_iters,
+        )
 
     @cute.jit
     def _finalize_row_warp(
@@ -2254,6 +2621,7 @@ class ReadOnlyFnFusedM18:
         pre: cute.Tensor,
         post: cute.Tensor,
         comb: cute.Tensor,
+        tokens: Int32 | None = None,
     ):
         square = Float32(cute.arch.shuffle_sync(value, Int32(0)))
         inv = cute.math.rsqrt(
@@ -2262,7 +2630,6 @@ class ReadOnlyFnFusedM18:
         )
         prevalue = Float32(cute.arch.shuffle_sync(value, lane + Int32(1)))
         postvalue = Float32(cute.arch.shuffle_sync(value, lane + Int32(5)))
-        cvalue = Float32(cute.arch.shuffle_sync(value, lane + Int32(9)))
         if lane < Int32(4):
             pre[Int64(row_fin) * Int64(4) + Int64(lane)] = Float32(1.0) / (
                 Float32(1.0)
@@ -2281,21 +2648,15 @@ class ReadOnlyFnFusedM18:
                     fastmath=True,
                 )
             )
-        if lane < Int32(16):
-            cvalue = cvalue * inv * Float32(scale[2]) + Float32(bias[lane + Int32(8)])
-        rowmax = _warp_quad_allreduce_max(cvalue)
-        cvalue = cute.math.exp(cvalue - rowmax, fastmath=True)
-        rowsum = _warp_quad_allreduce_sum(cvalue)
-        cvalue = cvalue * cute.arch.rcp_approx(rowsum) + Float32(self.hc_eps)
-        colsum = _warp_column4_allreduce_sum(cvalue) + Float32(self.hc_eps)
-        cvalue *= cute.arch.rcp_approx(colsum)
-        for _ in cutlass.range_constexpr(self.sinkhorn_iters - 1):
-            rowsum = _warp_quad_allreduce_sum(cvalue) + Float32(self.hc_eps)
-            cvalue *= cute.arch.rcp_approx(rowsum)
-            colsum = _warp_column4_allreduce_sum(cvalue) + Float32(self.hc_eps)
-            cvalue *= cute.arch.rcp_approx(colsum)
-        if lane < Int32(16):
-            comb[Int64(row_fin) * Int64(16) + Int64(lane)] = cvalue
+        if const_expr(tokens is None):
+            self._sinkhorn_lane0(row_fin, lane, value, inv, scale, bias, comb)
+        else:
+            if tokens <= Int32(4):
+                self._sinkhorn_lane0(row_fin, lane, value, inv, scale, bias, comb)
+            else:
+                self._sinkhorn_warp_parallel(
+                    row_fin, lane, value, inv, scale, bias, comb
+                )
 
 
 def _cluster_post_y_norm_context_key(
@@ -2316,6 +2677,57 @@ def _cluster_post_y_norm_context_key(
     if cluster_size is not None:
         return ()
     return (mhc_post_ynorm_cluster4_max_m(), mhc_post_ynorm_cluster2_max_m())
+
+
+def _validate_mxfp8_scale_buffers(
+    tokens: int,
+    hidden: int,
+    *,
+    emit_mxfp8: bool,
+    emit_mxfp8_dense: bool,
+    emit_scale_rows: bool,
+    a_values,
+    a_scales,
+    a_scales_mma,
+) -> None:
+    if emit_mxfp8:
+        if a_values is None:
+            raise ValueError("emit_mxfp8=True requires a_values to be allocated")
+        required_val_bytes = tokens * hidden
+        actual_val_bytes = int(a_values.numel()) * int(a_values.element_size())
+        if actual_val_bytes < required_val_bytes:
+            raise ValueError(
+                f"a_values requires at least {required_val_bytes} bytes "
+                f"for tokens={tokens}, hidden={hidden}, got {actual_val_bytes}"
+            )
+    if emit_mxfp8 and emit_scale_rows:
+        if a_scales is None:
+            raise ValueError("emit_scale_rows=True requires a_scales to be allocated")
+        if not a_scales.is_contiguous():
+            raise ValueError("a_scales must be contiguous")
+        required_scale_bytes = tokens * (hidden // 32)
+        actual_scale_bytes = int(a_scales.numel()) * int(a_scales.element_size())
+        if actual_scale_bytes < required_scale_bytes:
+            raise ValueError(
+                f"a_scales requires at least {required_scale_bytes} bytes "
+                f"for tokens={tokens}, hidden={hidden}, got {actual_scale_bytes}"
+            )
+        if a_scales.numel() > 0 and int(a_scales.data_ptr()) % 4 != 0:
+            raise ValueError("a_scales must be 4-byte aligned")
+    if emit_mxfp8_dense:
+        if a_scales_mma is None:
+            raise ValueError(
+                "emit_mxfp8_dense=True requires a_scales_mma to be allocated"
+            )
+        required_mma_bytes = ((tokens + 127) // 128) * ((hidden // 32 + 3) // 4) * 512
+        actual_mma_bytes = int(a_scales_mma.numel()) * int(a_scales_mma.element_size())
+        if actual_mma_bytes < required_mma_bytes:
+            raise ValueError(
+                f"a_scales_mma requires at least {required_mma_bytes} bytes "
+                f"for tokens={tokens}, hidden={hidden}, got {actual_mma_bytes}"
+            )
+        if a_scales_mma.numel() > 0 and int(a_scales_mma.data_ptr()) % 4 != 0:
+            raise ValueError("a_scales_mma must be 4-byte aligned")
 
 
 @program_cache(context_key=_cluster_post_y_norm_context_key)
@@ -2361,8 +2773,8 @@ def _compile_cluster_post_y_norm(
         make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(Uint32, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=4),
+        make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=4),
     )
     compiled_by_cluster: dict[int, object] = {}
     with torch.cuda.device(ordinal):
@@ -2399,7 +2811,7 @@ def _compile_cluster_post_y_norm(
                 Int32(1),
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
-                    "norm.mhc.cluster_post_y_norm", 8, key
+                    "norm.mhc.cluster_post_y_norm", 9, key
                 ),
             )
     fixed_raw = (
@@ -2437,16 +2849,22 @@ def _compile_cluster_post_y_norm(
         x_t = residual if pre_only else x
         pp_t = incoming if pre_only else prev_post
         pc_t = incoming if pre_only else prev_comb
-        if emit_mxfp8 and a_values is None:
-            raise ValueError("emit_mxfp8=True requires a_values to be allocated")
-        if emit_mxfp8 and emit_scale_rows_resolved and a_scales is None:
-            raise ValueError("emit_scale_rows=True requires a_scales to be allocated")
-        if emit_mxfp8_dense and a_scales_mma is None:
-            raise ValueError(
-                "emit_mxfp8_dense=True requires a_scales_mma to be allocated"
-            )
+        _validate_mxfp8_scale_buffers(
+            tokens,
+            hidden,
+            emit_mxfp8=emit_mxfp8,
+            emit_mxfp8_dense=emit_mxfp8_dense,
+            emit_scale_rows=emit_scale_rows_resolved,
+            a_values=a_values,
+            a_scales=a_scales,
+            a_scales_mma=a_scales_mma,
+        )
         av_t = a_values if (emit_mxfp8 and a_values is not None) else y
-        as_t = a_scales if (emit_mxfp8 and a_scales is not None) else y
+        as_t = (
+            a_scales
+            if (emit_mxfp8 and emit_scale_rows_resolved and a_scales is not None)
+            else y
+        )
         am_t = a_scales_mma if (emit_mxfp8_dense and a_scales_mma is not None) else as_t
         stream_int = stream.cuda_stream if hasattr(stream, "cuda_stream") else stream
         run_compiled(
@@ -2489,10 +2907,10 @@ def _compile_cluster_post_y_norm(
                     Uint32, av_t.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
                 ),
                 make_ptr(
-                    Uint8, as_t.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+                    Uint8, as_t.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
                 ),
                 make_ptr(
-                    Uint8, am_t.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+                    Uint8, am_t.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
                 ),
                 Int32(tokens),
                 cuda_stream_from_int_or_current(stream_int),
@@ -2725,6 +3143,7 @@ def compile_readonly_fn_sinkhorn(
     raw_finalize_m8 = None
     raw_finalize_wide = None
     raw_fused_m18 = None
+    m8_fin = None
     programs = []
     with torch.cuda.device(ordinal):
         if need_m8:
@@ -2742,22 +3161,24 @@ def compile_readonly_fn_sinkhorn(
                 ),
             )
             programs.append(raw_partial_m8)
+            m8_fin = _SplitFinalize(
+                hidden,
+                rms_eps,
+                hc_eps,
+                sinkhorn_iters,
+                num_partials=m8_num_partials,
+                use_pdl=wait_pdl,
+                has_done_flag=has_done_flag,
+                use_lane0_sinkhorn=True,
+            )
             raw_finalize_m8 = b12x_compile(
-                _SplitFinalize(
-                    hidden,
-                    rms_eps,
-                    hc_eps,
-                    sinkhorn_iters,
-                    num_partials=m8_num_partials,
-                    use_pdl=wait_pdl,
-                    has_done_flag=has_done_flag,
-                ),
+                m8_fin,
                 *fake_f,
                 Int32(1),
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
                     "norm.mhc.split_finalize",
-                    6,
+                    7,
                     (
                         hidden,
                         m8_num_partials,
@@ -2766,6 +3187,7 @@ def compile_readonly_fn_sinkhorn(
                         sinkhorn_iters,
                         wait_pdl,
                         has_done_flag,
+                        m8_fin.use_lane0_sinkhorn,
                     ),
                 ),
             )
@@ -2785,25 +3207,31 @@ def compile_readonly_fn_sinkhorn(
                 ),
             )
             programs.append(raw_partial_wide)
-            if raw_finalize_m8 is not None and m8_num_partials == wide_num_partials:
+            wide_fin = _SplitFinalize(
+                hidden,
+                rms_eps,
+                hc_eps,
+                sinkhorn_iters,
+                num_partials=wide_num_partials,
+                use_pdl=wait_pdl,
+                has_done_flag=has_done_flag,
+            )
+            if (
+                raw_finalize_m8 is not None
+                and m8_fin is not None
+                and m8_num_partials == wide_num_partials
+                and wide_fin.use_lane0_sinkhorn == m8_fin.use_lane0_sinkhorn
+            ):
                 raw_finalize_wide = raw_finalize_m8
             else:
                 raw_finalize_wide = b12x_compile(
-                    _SplitFinalize(
-                        hidden,
-                        rms_eps,
-                        hc_eps,
-                        sinkhorn_iters,
-                        num_partials=wide_num_partials,
-                        use_pdl=wait_pdl,
-                        has_done_flag=has_done_flag,
-                    ),
+                    wide_fin,
                     *fake_f,
                     Int32(1),
                     current_cuda_stream(),
                     compile_spec=KernelCompileSpec.from_key(
                         "norm.mhc.split_finalize",
-                        6,
+                        7,
                         (
                             hidden,
                             wide_num_partials,
@@ -2812,6 +3240,7 @@ def compile_readonly_fn_sinkhorn(
                             sinkhorn_iters,
                             wait_pdl,
                             has_done_flag,
+                            wide_fin.use_lane0_sinkhorn,
                         ),
                     ),
                 )
@@ -2833,7 +3262,7 @@ def compile_readonly_fn_sinkhorn(
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
                     "norm.mhc.readonly_fn_fused_m18",
-                    8,
+                    9,
                     (
                         hidden,
                         fused_m18_ctas,
@@ -3103,8 +3532,13 @@ def _cluster_allreduce_required_regimes(
     row_blocks = _cluster_ar_row_blocks(max_tokens_i)
     if cluster_size is not None:
         return ((int(cluster_size), row_blocks),)
-    regimes: list[tuple[int, int]] = [(4, min(max_tokens_i, 4))]
-    if max_tokens_i >= 5:
+    regimes: list[tuple[int, int]] = [
+        (
+            _MAX_CLUSTER_ALLREDUCE_SIZE,
+            min(max_tokens_i, _CLUSTER_AR_MHC_CLUSTER4_MAX_TOKENS),
+        )
+    ]
+    if max_tokens_i > _CLUSTER_AR_MHC_CLUSTER4_MAX_TOKENS:
         regimes.append((1, row_blocks))
     return tuple(regimes)
 
@@ -3369,6 +3803,9 @@ class ClusterMhcAllReducePostYNorm:
         norm_is_bf16: bool,
         cluster_size: int = 8,
         emit_mxfp8: bool = False,
+        emit_mxfp8_dense: bool = False,
+        min_amax: float = 0.0,
+        emit_scale_rows: bool | None = None,
         has_addend: bool = False,
         device_slot_selection: bool = True,
         slot_bias: int = 0,
@@ -3414,7 +3851,17 @@ class ClusterMhcAllReducePostYNorm:
             raise ValueError(
                 f"ClusterMhcAllReducePostYNorm requires threads <= 1024, got {self.threads}"
             )
-        self.emit_mxfp8 = bool(emit_mxfp8)
+        self.emit_mxfp8_dense = bool(emit_mxfp8_dense)
+        self.emit_mxfp8 = bool(emit_mxfp8) or self.emit_mxfp8_dense
+        self.emit_scale_rows = (
+            (not self.emit_mxfp8_dense)
+            if emit_scale_rows is None
+            else bool(emit_scale_rows)
+        )
+        self.min_amax = float(min_amax)
+        self.groups_k = self.hidden // 32
+        self.k_tiles = (self.groups_k + 3) // 4
+        self.mma_tile_m_stride = self.k_tiles * 512
         self.has_addend = bool(has_addend)
         self.device_slot_selection = bool(device_slot_selection)
         self.slot_bias = int(slot_bias) & 1 if self.device_slot_selection else 0
@@ -3438,6 +3885,7 @@ class ClusterMhcAllReducePostYNorm:
         y_ptr: cute.Pointer,
         a_values_u32_ptr: cute.Pointer,
         a_scales_ptr: cute.Pointer,
+        a_scales_mma_ptr: cute.Pointer,
         shard_packs: Int64,
         payload_ready_region_packs: Int64,
         tokens: Int32,
@@ -3460,6 +3908,9 @@ class ClusterMhcAllReducePostYNorm:
                 a_values_u32_ptr, cute.make_layout((Int64(1) << Int64(30),))
             ),
             cute.make_tensor(a_scales_ptr, cute.make_layout((Int64(1) << Int64(30),))),
+            cute.make_tensor(
+                a_scales_mma_ptr, cute.make_layout((Int64(1) << Int64(30),))
+            ),
             shard_packs,
             payload_ready_region_packs,
             tokens,
@@ -3498,6 +3949,7 @@ class ClusterMhcAllReducePostYNorm:
         y_ptr: cute.Pointer,
         a_values_u32: cute.Tensor,
         a_scales: cute.Tensor,
+        a_scales_mma: cute.Tensor,
         shard_packs: Int64,
         payload_ready_region_packs: Int64,
         tokens: Int32,
@@ -3568,6 +4020,7 @@ class ClusterMhcAllReducePostYNorm:
                     y_ptr,
                     a_values_u32,
                     a_scales,
+                    a_scales_mma,
                     shard_packs,
                     payload_ready_region_packs,
                 )
@@ -3596,8 +4049,20 @@ class ClusterMhcAllReducePostYNorm:
                 y_ptr,
                 a_values_u32,
                 a_scales,
+                a_scales_mma,
                 shard_packs,
                 payload_ready_region_packs,
+            )
+
+        if const_expr(self.emit_mxfp8_dense):
+            fill_scale_mma_mtail_127(
+                get_ptr_as_int64(a_scales_mma, Int64(0)),
+                tokens,
+                Int32(self.k_tiles),
+                Int32(by) * Int32(gdim_x) + Int32(c_rank),
+                Int32(gdim_x) * Int32(gdim_y),
+                Int32(tid),
+                Int32(self.threads),
             )
 
         if const_expr(self.cluster_size > 1):
@@ -3607,8 +4072,9 @@ class ClusterMhcAllReducePostYNorm:
             cute.arch.cluster_wait()
 
         if const_expr(
-            self.release_dependents
-            and not (self.use_pdl and self.early_release_dependents)
+            self.use_pdl
+            and self.release_dependents
+            and not self.early_release_dependents
         ):
             cute.arch.sync_threads()
             cute.arch.griddepcontrol_launch_dependents()
@@ -3637,6 +4103,7 @@ class ClusterMhcAllReducePostYNorm:
         y_ptr: cute.Pointer,
         a_values_u32: cute.Tensor,
         a_scales: cute.Tensor,
+        a_scales_mma: cute.Tensor,
         shard_packs: Int64,
         payload_ready_region_packs: Int64,
     ):
@@ -4047,30 +4514,147 @@ class ClusterMhcAllReducePostYNorm:
         if const_expr(self.emit_mxfp8):
             max_abs = fmax_f32(max_abs, cute.arch.shuffle_sync_bfly(max_abs, offset=1))
             max_abs = fmax_f32(max_abs, cute.arch.shuffle_sync_bfly(max_abs, offset=2))
+            if const_expr(self.min_amax > 0.0):
+                max_abs = fmax_f32(max_abs, Float32(self.min_amax))
+            _, scale_byte = pow2_ceil_ue8m0(max_abs * Float32(1.0 / FLOAT8_E4M3_MAX))
+            if max_abs == Float32(0.0):
+                scale_byte = Uint32(127)
             if active:
-                _, scale_byte = pow2_ceil_ue8m0(
-                    max_abs * Float32(1.0 / FLOAT8_E4M3_MAX)
-                )
-                if max_abs == Float32(0.0):
-                    scale_byte = Uint32(127)
                 inv_sc = ue8m0_to_output_scale(scale_byte)
                 word_base = Int64(row) * Int64(self.hidden // 4) + Int64(pack * 2)
-                a_values_u32[word_base] = cvt_f32x4_to_e4m3x4(
+                w_lo = cvt_f32x4_to_e4m3x4(
                     vals_f[0] * inv_sc,
                     vals_f[1] * inv_sc,
                     vals_f[2] * inv_sc,
                     vals_f[3] * inv_sc,
                 )
-                a_values_u32[word_base + Int64(1)] = cvt_f32x4_to_e4m3x4(
+                w_hi = cvt_f32x4_to_e4m3x4(
                     vals_f[4] * inv_sc,
                     vals_f[5] * inv_sc,
                     vals_f[6] * inv_sc,
                     vals_f[7] * inv_sc,
                 )
-                if (lane & Int32(3)) == Int32(0):
-                    a_scales[
-                        Int64(row) * Int64(self.hidden // 32) + Int64(pack >> Int32(2))
-                    ] = scale_byte.to(Uint8)
+                st_global_v2_u32(get_ptr_as_int64(a_values_u32, word_base), w_lo, w_hi)
+            if const_expr(self.emit_scale_rows or self.emit_mxfp8_dense):
+                if const_expr(self.packs_per_cta % 16 == 0 and self.groups_k % 4 == 0):
+                    half_lane0 = (Int32(lane) >> Int32(4)) << Int32(4)
+                    sb0 = scale_byte & Uint32(0xFF)
+                    sb1 = cute.arch.shuffle_sync(sb0, half_lane0 + Int32(4))
+                    sb2 = cute.arch.shuffle_sync(sb0, half_lane0 + Int32(8))
+                    sb3 = cute.arch.shuffle_sync(sb0, half_lane0 + Int32(12))
+                    if active and (Int32(lane) & Int32(15)) == Int32(0):
+                        packed_sf = (
+                            sb0
+                            | (sb1 << Uint32(8))
+                            | (sb2 << Uint32(16))
+                            | (sb3 << Uint32(24))
+                        )
+                        group0 = Int32(pack) >> Int32(2)
+                        if const_expr(self.emit_scale_rows):
+                            st_global_u32(
+                                get_ptr_as_int64(
+                                    a_scales,
+                                    Int64(row) * Int64(self.groups_k) + Int64(group0),
+                                ),
+                                packed_sf,
+                            )
+                        if const_expr(self.emit_mxfp8_dense):
+                            mma_r32 = row % Int32(32)
+                            mma_r4 = (row // Int32(32)) % Int32(4)
+                            mma_tm = row // Int32(128)
+                            mma_tk = group0 >> Int32(2)
+                            scale_mma_offset = (
+                                mma_r32 * Int32(16)
+                                + mma_r4 * Int32(4)
+                                + mma_tm * Int32(self.mma_tile_m_stride)
+                                + mma_tk * Int32(512)
+                            )
+                            st_global_u32(
+                                get_ptr_as_int64(a_scales_mma, Int64(scale_mma_offset)),
+                                packed_sf,
+                            )
+                else:
+                    if active and (Int32(lane) & Int32(3)) == Int32(0):
+                        group = Int32(pack) >> Int32(2)
+                        scale_u8 = scale_byte.to(Uint8)
+                        if const_expr(self.emit_scale_rows):
+                            a_scales[
+                                Int64(row) * Int64(self.groups_k) + Int64(group)
+                            ] = scale_u8
+                        if const_expr(self.emit_mxfp8_dense):
+                            mma_r32 = row % Int32(32)
+                            mma_r4 = (row // Int32(32)) % Int32(4)
+                            mma_tm = row // Int32(128)
+                            mma_k4 = group % Int32(4)
+                            mma_tk = group // Int32(4)
+                            scale_mma_offset = (
+                                mma_r32 * Int32(16)
+                                + mma_r4 * Int32(4)
+                                + mma_tm * Int32(self.mma_tile_m_stride)
+                                + mma_k4
+                                + mma_tk * Int32(512)
+                            )
+                            a_scales_mma[Int64(scale_mma_offset)] = scale_u8
+                            if const_expr(self.groups_k % 4 != 0):
+                                if group == Int32(self.groups_k - 1):
+                                    for pad_k4 in cutlass.range_constexpr(
+                                        self.groups_k % 4, 4
+                                    ):
+                                        pad_offset = (
+                                            mma_r32 * Int32(16)
+                                            + mma_r4 * Int32(4)
+                                            + mma_tm * Int32(self.mma_tile_m_stride)
+                                            + Int32(pad_k4)
+                                            + mma_tk * Int32(512)
+                                        )
+                                        a_scales_mma[Int64(pad_offset)] = Uint8(127)
+
+
+def _cluster_allreduce_post_y_norm_ptr_args(
+    peer_table_address: int,
+    signal_table_address: int,
+    x_ptr: int,
+    add_ptr: int,
+    residual_ptr: int,
+    prev_post_ptr: int,
+    prev_comb_ptr: int,
+    incoming_ptr: int,
+    norm_weight_ptr: int,
+    norm_cute_dt,
+    out_ptr: int,
+    y_ptr: int,
+    a_values_ptr: int,
+    a_scales_ptr: int,
+    a_scales_mma_ptr: int,
+):
+    return (
+        make_ptr(
+            cutlass.Uint64,
+            int(peer_table_address),
+            cute.AddressSpace.gmem,
+            assumed_align=8,
+        ),
+        make_ptr(
+            cutlass.Uint64,
+            int(signal_table_address),
+            cute.AddressSpace.gmem,
+            assumed_align=8,
+        ),
+        make_ptr(BFloat16, x_ptr, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(BFloat16, add_ptr, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(BFloat16, residual_ptr, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(Float32, prev_post_ptr, cute.AddressSpace.gmem, assumed_align=4),
+        make_ptr(Float32, prev_comb_ptr, cute.AddressSpace.gmem, assumed_align=4),
+        make_ptr(Float32, incoming_ptr, cute.AddressSpace.gmem, assumed_align=4),
+        make_ptr(
+            norm_cute_dt, norm_weight_ptr, cute.AddressSpace.gmem, assumed_align=4
+        ),
+        make_ptr(BFloat16, out_ptr, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(BFloat16, y_ptr, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(Uint32, a_values_ptr, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(Uint8, a_scales_ptr, cute.AddressSpace.gmem, assumed_align=4),
+        make_ptr(Uint8, a_scales_mma_ptr, cute.AddressSpace.gmem, assumed_align=4),
+    )
 
 
 @program_cache
@@ -4084,6 +4668,9 @@ def compile_cluster_allreduce_post_y_norm(
     *,
     cluster_size: int | None = None,
     emit_mxfp8: bool = False,
+    emit_mxfp8_dense: bool = False,
+    min_amax: float = 0.0,
+    emit_scale_rows: bool | None = None,
     has_addend: bool = False,
     device_slot_selection: bool = True,
     slot_bias: int = 0,
@@ -4097,7 +4684,12 @@ def compile_cluster_allreduce_post_y_norm(
     rank = int(rank)
     norm_eps = float(norm_eps)
     norm_is_bf16 = norm_dtype == torch.bfloat16
-    emit_mxfp8 = bool(emit_mxfp8)
+    emit_mxfp8_dense = bool(emit_mxfp8_dense)
+    emit_mxfp8 = bool(emit_mxfp8) or emit_mxfp8_dense
+    emit_scale_rows_resolved = (
+        (not emit_mxfp8_dense) if emit_scale_rows is None else bool(emit_scale_rows)
+    )
+    min_amax = float(min_amax)
     has_addend = bool(has_addend)
     device_slot_selection = bool(device_slot_selection)
     slot_bias = int(slot_bias) & 1 if device_slot_selection else 0
@@ -4120,13 +4712,16 @@ def compile_cluster_allreduce_post_y_norm(
                 f"(packs={packs}); expected one of {CLUSTER_AR_MHC_CLUSTER_SIZES}"
             )
     specs: list[tuple[int, str]] = []
-    # Compile exactly the reachable (cluster_size, transport) pairs across
-    # all token regimes: M=1 (oneshot), M=2..4 (rsag/oneshot), and M=5..4096 (cs=1,
+    # Compile the reachable (cluster_size, transport) pairs across all token
+    # regimes: M=1 (oneshot), M=2..4 (cs=4 rsag/oneshot), and M=5..4096 (cs=1,
     # looping up to 32 rows per CTA across 128 row blocks when M > 128).
     # Runtime dispatch clamps requested_cs <= cluster_allreduce_cluster_size(tokens) <= 4,
-    # so any cluster_size > _MAX_CLUSTER_ALLREDUCE_SIZE (e.g. legacy cluster_size=8)
-    # never compiles unreachable cs=8 cubins.
-    for sample_tokens in (1, 2, 5):
+    # so any cluster_size > _MAX_CLUSTER_ALLREDUCE_SIZE never compiles unreachable cubins.
+    for sample_tokens in (
+        1,
+        _CLUSTER_AR_MHC_CLUSTER4_MAX_TOKENS,
+        _CLUSTER_AR_MHC_CLUSTER4_MAX_TOKENS + 1,
+    ):
         req_cs = (
             int(cluster_size)
             if cluster_size is not None
@@ -4141,20 +4736,8 @@ def compile_cluster_allreduce_post_y_norm(
         specs.append((cs, resolved_t))
     specs = list(dict.fromkeys(specs))
 
-    fake = (
-        make_ptr(cutlass.Uint64, 16, cute.AddressSpace.gmem, assumed_align=8),
-        make_ptr(cutlass.Uint64, 16, cute.AddressSpace.gmem, assumed_align=8),
-        make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
-        make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
-        make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=4),
-        make_ptr(norm_cute_dt, 16, cute.AddressSpace.gmem, assumed_align=4),
-        make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Uint32, 16, cute.AddressSpace.gmem, assumed_align=16),
-        make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
+    fake = _cluster_allreduce_post_y_norm_ptr_args(
+        16, 16, 16, 16, 16, 16, 16, 16, 16, norm_cute_dt, 16, 16, 16, 16, 16
     )
     compiled_by_spec: dict[tuple[int, str], object] = {}
     max_resident_rows_by_spec: dict[tuple[int, str], int | None] = {}
@@ -4168,6 +4751,9 @@ def compile_cluster_allreduce_post_y_norm(
                 norm_is_bf16,
                 cluster_size=cs,
                 emit_mxfp8=emit_mxfp8,
+                emit_mxfp8_dense=emit_mxfp8_dense,
+                min_amax=min_amax,
+                emit_scale_rows=emit_scale_rows_resolved,
                 has_addend=has_addend,
                 device_slot_selection=device_slot_selection,
                 slot_bias=slot_bias,
@@ -4184,6 +4770,9 @@ def compile_cluster_allreduce_post_y_norm(
                 "bf16" if norm_is_bf16 else "fp32",
                 cs,
                 emit_mxfp8,
+                emit_mxfp8_dense,
+                min_amax,
+                emit_scale_rows_resolved,
                 has_addend,
                 device_slot_selection,
                 slot_bias,
@@ -4200,7 +4789,9 @@ def compile_cluster_allreduce_post_y_norm(
                 Int32(1),
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
-                    "norm.mhc.cluster_allreduce_post_y_norm", 9, key
+                    "norm.mhc.cluster_allreduce_post_y_norm",
+                    _CLUSTER_AR_POST_Y_NORM_SPEC_VERSION,
+                    key,
                 ),
             )
             compiled_by_spec[(cs, resolved_t)] = compiled
@@ -4237,6 +4828,7 @@ def compile_cluster_allreduce_post_y_norm(
         input_addend=None,
         a_values=None,
         a_scales=None,
+        a_scales_mma=None,
         stream=None,
         available_sms: int | None = None,
     ):
@@ -4283,6 +4875,16 @@ def compile_cluster_allreduce_post_y_norm(
         cs = _safe_cluster_allreduce_size(
             tokens, requested_cs, eff_sm_count, hidden=hidden
         )
+        _validate_mxfp8_scale_buffers(
+            tokens,
+            hidden,
+            emit_mxfp8=emit_mxfp8,
+            emit_mxfp8_dense=emit_mxfp8_dense,
+            emit_scale_rows=emit_scale_rows_resolved,
+            a_values=a_values,
+            a_scales=a_scales,
+            a_scales_mma=a_scales_mma,
+        )
         row_blocks = _cluster_ar_row_blocks(tokens)
         record_min_compute_sms(row_blocks * int(cs))
         resolved_t = (
@@ -4302,7 +4904,12 @@ def compile_cluster_allreduce_post_y_norm(
             )
         add_t = input_addend if has_addend else x
         av_t = a_values if (emit_mxfp8 and a_values is not None) else y
-        as_t = a_scales if (emit_mxfp8 and a_scales is not None) else y
+        as_t = (
+            a_scales
+            if (emit_mxfp8 and emit_scale_rows_resolved and a_scales is not None)
+            else y
+        )
+        am_t = a_scales_mma if (emit_mxfp8_dense and a_scales_mma is not None) else as_t
         sig_addr = (
             int(signal_table_address)
             if device_slot_selection
@@ -4311,65 +4918,22 @@ def compile_cluster_allreduce_post_y_norm(
         run_compiled(
             raw,
             (
-                make_ptr(
-                    cutlass.Uint64,
-                    int(peer_table_address),
-                    cute.AddressSpace.gmem,
-                    assumed_align=8,
-                ),
-                make_ptr(
-                    cutlass.Uint64,
+                *_cluster_allreduce_post_y_norm_ptr_args(
+                    peer_table_address,
                     sig_addr,
-                    cute.AddressSpace.gmem,
-                    assumed_align=8,
-                ),
-                make_ptr(
-                    BFloat16, x.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
-                ),
-                make_ptr(
-                    BFloat16, add_t.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
-                ),
-                make_ptr(
-                    BFloat16,
+                    x.data_ptr(),
+                    add_t.data_ptr(),
                     residual.data_ptr(),
-                    cute.AddressSpace.gmem,
-                    assumed_align=16,
-                ),
-                make_ptr(
-                    Float32,
                     prev_post.data_ptr(),
-                    cute.AddressSpace.gmem,
-                    assumed_align=4,
-                ),
-                make_ptr(
-                    Float32,
                     prev_comb.data_ptr(),
-                    cute.AddressSpace.gmem,
-                    assumed_align=4,
-                ),
-                make_ptr(
-                    Float32,
                     incoming.data_ptr(),
-                    cute.AddressSpace.gmem,
-                    assumed_align=4,
-                ),
-                make_ptr(
-                    norm_cute_dt,
                     norm_weight.data_ptr(),
-                    cute.AddressSpace.gmem,
-                    assumed_align=4,
-                ),
-                make_ptr(
-                    BFloat16, out.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
-                ),
-                make_ptr(
-                    BFloat16, y.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
-                ),
-                make_ptr(
-                    Uint32, av_t.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
-                ),
-                make_ptr(
-                    Uint8, as_t.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+                    norm_cute_dt,
+                    out.data_ptr(),
+                    y.data_ptr(),
+                    av_t.data_ptr(),
+                    as_t.data_ptr(),
+                    am_t.data_ptr(),
                 ),
                 Int64(int(shard_packs)),
                 Int64(int(payload_ready_region_packs)),
@@ -4388,6 +4952,7 @@ __all__ = [
     "CLUSTER_AR_MHC_ONESHOT_MAX_TOKENS",
     "CLUSTER_AR_MHC_WORLD_SIZES",
     "ClusterMhcAllReducePostYNorm",
+    "MHC_CLUSTER_AR_SUPPORTS_MXFP8_DENSE",
     "MHC_SPLIT_LAGGED_SUPPORTS_FUSED_M18",
     "ReadOnlyFnFusedM18",
     "ReadOnlyFnPartial",

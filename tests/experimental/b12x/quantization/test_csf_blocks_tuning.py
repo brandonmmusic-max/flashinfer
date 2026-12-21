@@ -304,7 +304,9 @@ def test_default_expansion_sm121_selection_and_graph_parity(
         if is_sm121 or is_sm120:
             direct = 64 <= routes <= experts // 2
             assert selected == CsfExpansionConfig(
-                groups_per_task=8,
+                groups_per_task=(
+                    16 if (is_sm121 and direct and quantization == "mxfp4") else 8
+                ),
                 shared_exceptions=(is_sm121 and quantization == "nvfp4"),
                 bitmap_routes=(routes >= 64 and not direct),
                 direct_routes=direct,

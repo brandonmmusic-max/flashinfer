@@ -32,6 +32,7 @@ from b12x._lib.intrinsics.memory import (
     st_global_v2_u32,
     u32_as_f32,
 )
+from b12x._lib.intrinsics.mxfp8_scale import fill_scale_mma_mtail_127
 from b12x._lib.intrinsics.packed import bfloat2_to_float2_scaled
 from b12x._lib.intrinsics.quantization import max_abs_32, quantize_block_fp8_mx
 from b12x._lib.runtime_control import (
@@ -46,44 +47,6 @@ _SWIGLU_DEFAULT_THREADS = 128
 _GRID_CTAS_PER_SM = 4
 _WARP_SUBGROUP_WIDTH = 4
 SUPPORTS_SWIGLU_QUANT_MTAIL_127 = True
-
-
-@cute.jit
-def _fill_scale_mma_mtail_127(
-    scale_mma: cute.Tensor,
-    m: Int32,
-    k_tiles: Int32,
-    bidx: Int32,
-    gdim: Int32,
-    tidx: Int32,
-    threads: Int32,
-) -> None:
-    """Fill M-tail rows ``[m, ceil(m/128)*128)`` of ``scale_mma`` with UE8M0 127.
-
-    Active rows occupy ``local_row < (m & 127)`` inside the final 128-row MMA
-    scale tile; tail words occupy ``local_row >= (m & 127)`` across all
-    ``k_tiles`` 512-byte blocks. Coalesced 32-bit ``st_global_u32`` stores of
-    ``0x7F7F7F7F`` cover four ``k4`` scale bytes per word and are disjoint from
-    active-row writes, so no inter-CTA synchronization is required.
-    """
-    tail_start = m & Int32(127)
-    if tail_start != Int32(0):
-        last_tile_m = m >> Int32(7)
-        mma_base = get_ptr_as_int64(scale_mma, Int64(0)) + Int64(last_tile_m) * Int64(
-            k_tiles
-        ) * Int64(512)
-        total_words = k_tiles * Int32(128)
-        word_idx = bidx * threads + tidx
-        stride = gdim * threads
-        while word_idx < total_words:
-            w = word_idx & Int32(127)
-            local_row = ((w & Int32(3)) << Int32(5)) | (w >> Int32(2))
-            if local_row >= tail_start:
-                st_global_u32(
-                    mma_base + Int64(word_idx) * Int64(4),
-                    Uint32(0x7F7F7F7F),
-                )
-            word_idx += stride
 
 
 def swiglu_mxfp8_rows_quant_launch_options(planned_rows: int) -> tuple[int, int]:
@@ -424,8 +387,8 @@ class _MXFP8RowsQuantLaunch:
                     values_u32[row, word0 + Int32(word)] = payload[word]
                 self._store_scale(scale_rows, scale_mma, row, group, scale_byte)
                 block += Int32(gdim) * Int32(self._threads)
-        _fill_scale_mma_mtail_127(
-            scale_mma,
+        fill_scale_mma_mtail_127(
+            get_ptr_as_int64(scale_mma, Int64(0)),
             m,
             Int32(self._k_tiles),
             Int32(bidx),
@@ -1081,8 +1044,8 @@ class _SwiGLUMXFP8RowsQuantLaunch:
                 elif in_bounds and lane4 == Int32(0):
                     self._store_scale(scale_rows, scale_mma, row, group, scale_byte)
                 task += Int32(gdim) * Int32(self._warps_per_cta)
-        _fill_scale_mma_mtail_127(
-            scale_mma,
+        fill_scale_mma_mtail_127(
+            get_ptr_as_int64(scale_mma, Int64(0)),
             m,
             Int32(self._k_tiles),
             Int32(bidx),

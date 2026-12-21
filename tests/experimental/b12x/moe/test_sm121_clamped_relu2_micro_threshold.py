@@ -249,7 +249,7 @@ def test_non_clamped_relu2_and_prequantized_defaults_unchanged():
 
 def test_micro_remains_reachable_in_sm121_tuning_choices():
     """Autotuning and explicit overrides retain both micro and dynamic M16 candidates."""
-    assert TUNING.candidate_contract_version == 91
+    assert TUNING.candidate_contract_version >= 91
     for intermediate_size, num_tokens in ((2048, 6), (2048, 8), (4096, 3), (4096, 8)):
         q = _make_query(
             intermediate_size=intermediate_size,

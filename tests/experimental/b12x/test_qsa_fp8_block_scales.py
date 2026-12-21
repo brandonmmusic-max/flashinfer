@@ -1845,7 +1845,7 @@ def test_cpu_selected_forward_cache_key_reuses_block_scale_mode(
 def test_cpu_selected_forward_fp8_block128_cache_key(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Direct fp8_block128 without LSE enables the FP8 Tensor Core kernel when requested."""
+    """Direct fp8_block128 enables the FP8 Tensor Core kernel with and without LSE when requested."""
     from b12x.attention.paged import _selected_forward as sf
     from b12x.attention.paged._controls import FP8_DIRECT_KV_WARPS, paged_controls
 
@@ -1952,7 +1952,8 @@ def test_cpu_selected_forward_fp8_block128_cache_key(
     assert k_fp8_w2 == k_fp8_w4
     assert k_fp8_w2[17:] == (ks.stride()[:3], vs.stride()[:3])
     assert k_bf16[16] is False
-    assert k_lse[16] is False
+    assert k_lse[16] is True
+    assert k_lse != k_fp8_w2
     assert k_split[16] is False
     assert k_diff_strides[16] is True
     assert k_diff_strides != k_fp8_w2
@@ -2627,3 +2628,489 @@ def test_selected_forward_fp8_block128_prepared_sparse_gqa() -> None:
         assert cos > 0.996, (
             f"Prepared sparse GQA (splits={splits}) cosine too low: {cos}"
         )
+
+
+@requires_sm120
+@pytest.mark.parametrize("rows", [64, 96, 128])
+def test_qsa_launch_sparse_paged_gqa_direct_override_below_split_limit(rows):
+    """Explicit direct=True runs the direct FP8-TC kernel at rows <= split_row_limit."""
+    from b12x._lib.compile_plan import program_keys
+
+    device = torch.device("cuda")
+    q_heads, kv_heads, head_dim = 16, 1, 256
+    page_size, seq_len, selection_width = 64, 4096, 2048
+    assert rows <= split_row_limit(kv_heads)
+
+    k_cache, v_cache, k_scales, v_scales, k_deq, v_deq, block_table = (
+        _populate_kv_caches(
+            seq_len=seq_len,
+            kv_heads=kv_heads,
+            head_dim=head_dim,
+            page_size=page_size,
+            kv_mode="fp8_block128",
+            device=device,
+            seed=901 + rows,
+        )
+    )
+    assert k_scales is not None and v_scales is not None
+    torch.manual_seed(902 + rows)
+    q = torch.randn(rows, q_heads, head_dim, dtype=torch.bfloat16, device=device) * 0.2
+    req_ids, qpos, selected = _build_selected_positions(
+        rows=rows,
+        seq_len=seq_len,
+        selection_width=selection_width,
+        device=device,
+        seed=903 + rows,
+    )
+    meta = lambda t: torch.empty_strided(
+        t.shape, t.stride(), dtype=t.dtype, device="meta"
+    )
+    with compile_only_launches():
+        programs = compile_sparse_paged_gqa(
+            query=meta(q),
+            key_cache=meta(k_cache),
+            value_cache=meta(v_cache),
+            request_ids=meta(req_ids),
+            selected_positions=meta(selected),
+            direct_kv_warps=2,
+            selected_forward_fp8=True,
+            key_scales=meta(k_scales),
+            value_scales=meta(v_scales),
+        )
+    load_programs(programs)
+
+    # Compile-only discovery with direct=True must record only the direct FP8 program.
+    out_meta = meta(q)
+    with compile_only_launches() as recorded:
+        launch_sparse_paged_gqa(
+            query=meta(q),
+            key_cache=meta(k_cache),
+            value_cache=meta(v_cache),
+            block_table=meta(block_table),
+            request_ids=meta(req_ids),
+            selected_positions=meta(selected),
+            query_positions=meta(qpos),
+            output=out_meta,
+            partial_output=None,
+            partial_lse=None,
+            softmax_scale=head_dim**-0.5,
+            block_n=16,
+            splits=1,
+            direct_kv_warps=2,
+            selected_forward_fp8=True,
+            direct=True,
+            key_scales=meta(k_scales),
+            value_scales=meta(v_scales),
+            _prepared=programs,
+        )
+    expected_direct_keys = set(program_keys(programs["direct"]))
+    assert set(recorded) == expected_direct_keys
+
+    out_prepared = torch.empty_like(q)
+    out_unprepared = torch.empty_like(q)
+    common = dict(
+        query=q,
+        key_cache=k_cache,
+        value_cache=v_cache,
+        block_table=block_table,
+        request_ids=req_ids,
+        selected_positions=selected,
+        query_positions=qpos,
+        partial_output=None,
+        partial_lse=None,
+        softmax_scale=head_dim**-0.5,
+        block_n=16,
+        splits=1,
+        direct_kv_warps=2,
+        selected_forward_fp8=True,
+        direct=True,
+        key_scales=k_scales,
+        value_scales=v_scales,
+    )
+    launch_sparse_paged_gqa(**common, output=out_prepared, _prepared=programs)
+    launch_sparse_paged_gqa(**common, output=out_unprepared)
+    torch.cuda.synchronize()
+    assert torch.equal(out_prepared, out_unprepared)
+
+    # Verify zero-allocation CUDA graph capture and replay.
+    out_graph = torch.empty_like(q)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        launch_sparse_paged_gqa(**common, output=out_graph, _prepared=programs)
+    out_graph.zero_()
+    alloc_before = torch.cuda.memory_allocated(device)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.cuda.memory_allocated(device) == alloc_before
+    assert torch.equal(out_graph, out_prepared)
+
+    check = torch.tensor([0, rows // 2, rows - 1], dtype=torch.long, device=device)
+    ref_out, _ = _reference_sparse_mqa(
+        query=q[check],
+        k_deq=k_deq,
+        v_deq=v_deq,
+        block_table=block_table,
+        request_ids=req_ids[check],
+        selected_positions=selected[check],
+        query_positions=qpos[check],
+        softmax_scale=head_dim**-0.5,
+    )
+    cos = F.cosine_similarity(
+        out_prepared[check].float().reshape(1, -1), ref_out.float().reshape(1, -1)
+    ).item()
+    assert cos > 0.996, f"direct=True prepared cosine too low at rows={rows}: {cos}"
+
+    # Invalid direct/splits combinations and non-contiguous outputs must be rejected.
+    with pytest.raises(ValueError, match="direct must be a bool or None"):
+        launch_sparse_paged_gqa(**{**common, "direct": 1}, output=out_prepared)
+    with pytest.raises(ValueError, match="direct sparse GQA requires splits=1"):
+        launch_sparse_paged_gqa(**{**common, "splits": 4}, output=out_prepared)
+    noncontig_out = torch.empty(
+        (rows, q_heads, head_dim + 16), dtype=torch.bfloat16, device=device
+    )[..., :head_dim]
+    with pytest.raises(ValueError, match="output must be contiguous"):
+        launch_sparse_paged_gqa(**common, output=noncontig_out, _prepared=programs)
+
+    # Explicit direct=False with splits=1 must route through split+merge and require partials.
+    with pytest.raises(
+        ValueError, match="split sparse GQA requires both partial tensors"
+    ):
+        launch_sparse_paged_gqa(
+            **{**common, "direct": False}, output=out_prepared, _prepared=programs
+        )
+    partial_out = torch.empty(
+        (rows, 1, q_heads, head_dim), dtype=torch.float32, device=device
+    )
+    partial_lse = torch.empty((rows, 1, q_heads), dtype=torch.float32, device=device)
+    split_prepared = torch.empty_like(q)
+    split_unprepared = torch.empty_like(q)
+    split_common = {
+        **common,
+        "direct": False,
+        "partial_output": partial_out,
+        "partial_lse": partial_lse,
+    }
+    launch_sparse_paged_gqa(**split_common, output=split_prepared, _prepared=programs)
+    launch_sparse_paged_gqa(**split_common, output=split_unprepared)
+    torch.cuda.synchronize()
+    assert torch.equal(split_prepared, split_unprepared)
+    split_cos = F.cosine_similarity(
+        split_prepared[check].float().reshape(1, -1), ref_out.float().reshape(1, -1)
+    ).item()
+    assert split_cos > 0.999, (
+        f"direct=False prepared cosine too low at rows={rows}: {split_cos}"
+    )
+
+
+def test_cpu_qsa_launch_sparse_paged_gqa_direct_override_contract():
+    """CPU contract test for direct=True/False/None validation and compile-only routing."""
+    from b12x.attention.qsa import launch_sparse_paged_gqa
+
+    q_heads, kv_heads, head_dim = 16, 1, 256
+    num_pages, page_size, topk = 8, 64, 64
+
+    def make_meta_inputs(rows: int):
+        q = torch.empty((rows, q_heads, head_dim), dtype=torch.bfloat16, device="meta")
+        k_cache = torch.empty(
+            (num_pages, page_size, kv_heads, head_dim),
+            dtype=torch.float8_e4m3fn,
+            device="meta",
+        )
+        v_cache = torch.empty_like(k_cache)
+        k_scales = torch.empty(
+            (num_pages, page_size, kv_heads, head_dim // 128),
+            dtype=torch.float32,
+            device="meta",
+        )
+        v_scales = torch.empty_like(k_scales)
+        block_table = torch.empty((1, num_pages), dtype=torch.int32, device="meta")
+        req_ids = torch.empty((rows,), dtype=torch.int32, device="meta")
+        selected = torch.empty((rows, topk), dtype=torch.int32, device="meta")
+        qpos = torch.empty((rows,), dtype=torch.int32, device="meta")
+        out = torch.empty_like(q)
+        p_out = torch.empty(
+            (rows, 1, q_heads, head_dim), dtype=torch.float32, device="meta"
+        )
+        p_lse = torch.empty((rows, 1, q_heads), dtype=torch.float32, device="meta")
+        return dict(
+            query=q,
+            key_cache=k_cache,
+            value_cache=v_cache,
+            block_table=block_table,
+            request_ids=req_ids,
+            selected_positions=selected,
+            query_positions=qpos,
+            output=out,
+            partial_output=p_out,
+            partial_lse=p_lse,
+            softmax_scale=head_dim**-0.5,
+            block_n=16,
+            splits=1,
+            direct_kv_warps=2,
+            selected_forward_fp8=True,
+            key_scales=k_scales,
+            value_scales=v_scales,
+        )
+
+    from types import SimpleNamespace
+    from b12x._lib.compile_plan import ProgramKey
+
+    direct_key = ProgramKey("cute", "direct-hash", "direct")
+    split_key = ProgramKey("cute", "split-hash", "split")
+    merge_key = ProgramKey("cute", "merge-hash", "merge")
+    fake_prepared = {
+        "direct": SimpleNamespace(__b12x_programs__=(direct_key,)),
+        "split": SimpleNamespace(__b12x_programs__=(split_key,)),
+        "merge": SimpleNamespace(__b12x_programs__=(merge_key,)),
+    }
+
+    # Below split_row_limit(1)=128: direct=True records direct; direct=False and direct=None record split+merge.
+    below = make_meta_inputs(64)
+    with compile_only_launches() as rec_direct:
+        launch_sparse_paged_gqa(
+            **{**below, "partial_output": None, "partial_lse": None},
+            direct=True,
+            _prepared=fake_prepared,
+        )
+    assert set(rec_direct) == {direct_key}
+
+    with compile_only_launches() as rec_split_explicit:
+        launch_sparse_paged_gqa(**below, direct=False, _prepared=fake_prepared)
+    assert set(rec_split_explicit) == {split_key, merge_key}
+
+    with compile_only_launches() as rec_split_default:
+        launch_sparse_paged_gqa(**below, direct=None, _prepared=fake_prepared)
+    assert set(rec_split_default) == {split_key, merge_key}
+
+    # Above split_row_limit(1)=128: direct=None records direct; direct=False records split+merge.
+    above = make_meta_inputs(160)
+    with compile_only_launches() as rec_above_default:
+        launch_sparse_paged_gqa(
+            **{**above, "partial_output": None, "partial_lse": None},
+            direct=None,
+            _prepared=fake_prepared,
+        )
+    assert set(rec_above_default) == {direct_key}
+
+    with compile_only_launches() as rec_above_split:
+        launch_sparse_paged_gqa(**above, direct=False, _prepared=fake_prepared)
+    assert set(rec_above_split) == {split_key, merge_key}
+
+    # Validation checks on CPU without CUDA.
+    with pytest.raises(ValueError, match="direct must be a bool or None"):
+        launch_sparse_paged_gqa(**below, direct=1, _prepared=fake_prepared)
+    with pytest.raises(ValueError, match="direct sparse GQA requires splits=1"):
+        launch_sparse_paged_gqa(
+            **{**below, "splits": 4}, direct=True, _prepared=fake_prepared
+        )
+    with pytest.raises(
+        ValueError, match="split sparse GQA requires both partial tensors"
+    ):
+        launch_sparse_paged_gqa(
+            **{**below, "partial_output": None, "partial_lse": None},
+            direct=None,
+            _prepared=fake_prepared,
+        )
+    with pytest.raises(
+        ValueError, match="split sparse GQA requires both partial tensors"
+    ):
+        with compile_only_launches():
+            launch_sparse_paged_gqa(
+                **{**above, "partial_output": None, "partial_lse": None},
+                direct=False,
+            )
+
+
+@requires_sm120
+@pytest.mark.parametrize(
+    "q_heads,kv_heads,seq_len,page_size,gated,block_scaled",
+    [
+        (8, 1, 4096, 64, False, True),
+        (16, 1, 4096, 64, True, True),
+        (8, 1, 137, 16, False, True),
+        (8, 1, 4096, 64, False, False),
+        (16, 1, 4096, 64, True, False),
+        (16, 2, 4096, 64, False, True),
+    ],
+)
+def test_selected_forward_fp8_return_lse_parity_and_dcp_combine(
+    q_heads: int,
+    kv_heads: int,
+    seq_len: int,
+    page_size: int,
+    gated: bool,
+    block_scaled: bool,
+) -> None:
+    """_FP8SelectedPositionPagedForwardKernel return_lse=True matches BF16 direct and FP32 DCP combine."""
+    from b12x.attention.paged import _selected_forward as sf
+
+    device = torch.device("cuda")
+    torch.manual_seed(42 + q_heads + seq_len + int(gated) + int(block_scaled))
+    rows = 32
+    head_dim = 256
+    sel_width = 2048
+    num_pages = (seq_len + page_size - 1) // page_size + 4
+
+    q = (
+        torch.randn((rows, q_heads, head_dim), device=device, dtype=torch.bfloat16)
+        * 0.5
+    )
+    k_bf16 = (
+        torch.randn(
+            (num_pages, page_size, kv_heads, head_dim),
+            device=device,
+            dtype=torch.bfloat16,
+        )
+        * 0.5
+    )
+    v_bf16 = (
+        torch.randn(
+            (num_pages, page_size, kv_heads, head_dim),
+            device=device,
+            dtype=torch.bfloat16,
+        )
+        * 0.5
+    )
+
+    if block_scaled:
+        k_fp8, k_scales = _reference_quantize_fp8_block128(k_bf16)
+        v_fp8, v_scales = _reference_quantize_fp8_block128(v_bf16)
+        k_descale = v_descale = None
+    else:
+        k_s = (k_bf16.float().abs().amax() / 448.0).clamp(min=1e-6)
+        v_s = (v_bf16.float().abs().amax() / 448.0).clamp(min=1e-6)
+        k_fp8 = (k_bf16.float() / k_s).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        v_fp8 = (v_bf16.float() / v_s).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        k_descale = torch.tensor([float(k_s)], device=device, dtype=torch.float32)
+        v_descale = torch.tensor([float(v_s)], device=device, dtype=torch.float32)
+        k_scales = v_scales = None
+
+    table_width = (seq_len + page_size - 1) // page_size
+    block_table = torch.arange(table_width, device=device, dtype=torch.int32).unsqueeze(
+        0
+    )
+    request_ids = torch.zeros((rows,), device=device, dtype=torch.int32)
+    # Include an invalid padding row (last row) and an all-masked row (row 1) to verify -inf LSE.
+    request_ids[-1] = -1
+    query_positions = torch.full((rows,), seq_len - 1, device=device, dtype=torch.int64)
+    selected_positions = torch.randint(
+        0, seq_len, (rows, sel_width), device=device, dtype=torch.int32
+    )
+    selected_positions[1, :] = -1
+    # Make row 2 partially masked (simulating short prompt on a DCP shard).
+    selected_positions[2, 17:] = -1
+
+    gate = (
+        torch.randn((rows, q_heads), device=device, dtype=torch.bfloat16)
+        if gated
+        else None
+    )
+    softmax_scale = head_dim**-0.5
+
+    out_fp8 = torch.empty_like(q)
+    lse_fp8 = torch.empty((rows, q_heads), device=device, dtype=torch.float32)
+    out_bf16 = torch.empty_like(q)
+    lse_bf16 = torch.empty((rows, q_heads), device=device, dtype=torch.float32)
+
+    common = dict(
+        query=q,
+        key_cache=k_fp8,
+        value_cache=v_fp8,
+        k_descale=k_descale,
+        v_descale=v_descale,
+        block_table=block_table,
+        request_ids=request_ids,
+        selected_positions=selected_positions,
+        query_positions=query_positions,
+        softmax_scale=softmax_scale,
+        kv_warps=2,
+        output_gate=gate,
+        key_scales=k_scales,
+        value_scales=v_scales,
+    )
+    sf.launch_selected_paged_gqa_direct(
+        **common, output=out_fp8, output_lse=lse_fp8, selected_forward_fp8=True
+    )
+    sf.launch_selected_paged_gqa_direct(
+        **common, output=out_bf16, output_lse=lse_bf16, selected_forward_fp8=False
+    )
+    torch.cuda.synchronize()
+
+    # Empty/all-masked row 1 and invalid row -1 must produce -inf LSE and zero output.
+    for empty_row in (1, rows - 1):
+        assert torch.all(torch.isneginf(lse_fp8[empty_row])), lse_fp8[empty_row]
+        assert torch.all(out_fp8[empty_row] == 0)
+
+    valid_rows = [r for r in range(rows) if r not in (1, rows - 1)]
+    lse_diff = (lse_fp8[valid_rows] - lse_bf16[valid_rows]).abs().max().item()
+    assert lse_diff < 5e-2, f"LSE max abs diff {lse_diff}"
+    cos = torch.nn.functional.cosine_similarity(
+        out_fp8[valid_rows].float().flatten(),
+        out_bf16[valid_rows].float().flatten(),
+        dim=0,
+    ).item()
+    assert cos > 0.999, f"output cosine {cos}"
+
+    # Verify 2-shard DCP LSE combine against unsharded full-selection call (ungated).
+    if not gated and seq_len >= 4096:
+        sel_a = selected_positions.clone()
+        sel_b = selected_positions.clone()
+        sel_a[:, sel_width // 2 :] = -1
+        sel_b[:, : sel_width // 2] = -1
+        out_a, lse_a = (
+            torch.empty_like(q),
+            torch.empty((rows, q_heads), device=device, dtype=torch.float32),
+        )
+        out_b, lse_b = (
+            torch.empty_like(q),
+            torch.empty((rows, q_heads), device=device, dtype=torch.float32),
+        )
+        sf.launch_selected_paged_gqa_direct(
+            **{**common, "selected_positions": sel_a},
+            output=out_a,
+            output_lse=lse_a,
+            selected_forward_fp8=True,
+        )
+        sf.launch_selected_paged_gqa_direct(
+            **{**common, "selected_positions": sel_b},
+            output=out_b,
+            output_lse=lse_b,
+            selected_forward_fp8=True,
+        )
+        torch.cuda.synchronize()
+        m_max = torch.maximum(lse_a, lse_b)
+        wa = torch.where(
+            torch.isneginf(lse_a), torch.zeros_like(lse_a), torch.exp(lse_a - m_max)
+        )
+        wb = torch.where(
+            torch.isneginf(lse_b), torch.zeros_like(lse_b), torch.exp(lse_b - m_max)
+        )
+        denom = (wa + wb).clamp(min=1e-30)
+        combined = out_a.float() * (wa / denom).unsqueeze(-1) + out_b.float() * (
+            wb / denom
+        ).unsqueeze(-1)
+        cos_dcp = torch.nn.functional.cosine_similarity(
+            combined[valid_rows].flatten(),
+            out_fp8[valid_rows].float().flatten(),
+            dim=0,
+        ).item()
+        assert cos_dcp > 0.9999, f"DCP 2-shard combine cosine {cos_dcp}"
+
+    # Verify CUDA graph capture + replay with return_lse=True.
+    if not gated and block_scaled and seq_len == 4096:
+        out_cg = torch.full_like(q, float("nan"))
+        lse_cg = torch.full(
+            (rows, q_heads), float("nan"), device=device, dtype=torch.float32
+        )
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            sf.launch_selected_paged_gqa_direct(
+                **common, output=out_cg, output_lse=lse_cg, selected_forward_fp8=True
+            )
+        out_cg.fill_(float("nan"))
+        lse_cg.fill_(float("nan"))
+        g.replay()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(out_cg, out_fp8, rtol=0, atol=0)
+        torch.testing.assert_close(lse_cg, lse_fp8, rtol=0, atol=0)
+        g.reset()

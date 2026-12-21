@@ -28,7 +28,7 @@ from ._tuning import TUNING, PagedDecodeConfig, PagedDecodeQuery, _consumer_warp
 
 _FORWARD_ID = "attention.paged_decode.forward"
 _MERGE_ID = "attention.paged_decode.merge"
-_COMPILE_VERSION = 10
+_COMPILE_VERSION = 11
 _KV_CUTE_DTYPE = {
     "bfloat16": cutlass.BFloat16,
     "float8_e4m3fn": cutlass.Uint8,
@@ -190,7 +190,11 @@ _LAUNCH_ONLY_FIELDS = frozenset(("max_batch", "sm_count", "max_splits"))
 
 
 def _compile_key(query: PagedDecodeQuery, config: PagedDecodeConfig) -> tuple:
-    fields = {**TUNING.encode_query(query), **config.to_dict()}
+    fields = {
+        **TUNING.encode_query(query),
+        **config.to_dict(),
+        "num_consumer_warps": _consumer_warps(query),
+    }
     excluded = _LAUNCH_ONLY_FIELDS | {"autotune_effort"}
     return tuple(sorted((k, v) for k, v in fields.items() if k not in excluded))
 

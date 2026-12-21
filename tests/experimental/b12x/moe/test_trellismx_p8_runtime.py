@@ -438,12 +438,14 @@ def test_the_runtime_declares_its_programs_as_a_compile_job() -> None:
             "dx2_phases": "_dx2_phases",
             # Launch axes: the runtime's spec carries their serving values,
             # which the launch configurations replace per candidate.
+            "arm": None,
             "grouped_tile_m": None,
             "rp2_stride": None,
         }.get(field.name, field.name)
         if name is not None:
             assert getattr(spec, field.name) == getattr(runtime, name), field.name
     assert spec.scale_sandwich is (runtime.scale_component is not None)
+    assert spec.arm == "auto"
     job = CompileJob.create(factory, spec, 300, CompileJob.DEVICE_ORDINAL)
     assert pickle.loads(pickle.dumps(job)) == job
     # A bounded prefill launches full chunks and a tail; other calls launch once.
@@ -660,14 +662,35 @@ def test_the_resident_grid_cap_has_one_owner_per_value() -> None:
     assert runtime.program_spec.mac_override == 96
     # A device/green-context SM bound clamps every owner so cooperative launches
     # stay resident on GPUs with fewer than 188 SMs (e.g. 48-SM GB10, 170-SM RTX 5090).
-    assert resolve_grid_cap(16, arm=192, config=64, policy=True, pin=96, max_clusters=48) == 48
-    assert resolve_grid_cap(16, arm=192, config=64, policy=True, pin=None, max_clusters=48) == 48
-    assert resolve_grid_cap(16, arm=192, config=0, policy=True, pin=None, max_clusters=48) == 48
-    assert resolve_grid_cap(32, arm=192, config=0, policy=True, pin=None, max_clusters=48) == 48
-    assert resolve_grid_cap(16, arm=64, config=0, policy=False, pin=None, max_clusters=48) == 48
+    assert (
+        resolve_grid_cap(16, arm=192, config=64, policy=True, pin=96, max_clusters=48)
+        == 48
+    )
+    assert (
+        resolve_grid_cap(16, arm=192, config=64, policy=True, pin=None, max_clusters=48)
+        == 48
+    )
+    assert (
+        resolve_grid_cap(16, arm=192, config=0, policy=True, pin=None, max_clusters=48)
+        == 48
+    )
+    assert (
+        resolve_grid_cap(32, arm=192, config=0, policy=True, pin=None, max_clusters=48)
+        == 48
+    )
+    assert (
+        resolve_grid_cap(16, arm=64, config=0, policy=False, pin=None, max_clusters=48)
+        == 48
+    )
     # When the GPU has at least 188 SMs, the policy cap is preserved unchanged.
-    assert resolve_grid_cap(16, arm=64, config=0, policy=True, pin=None, max_clusters=188) == 188
-    assert resolve_grid_cap(32, arm=64, config=0, policy=True, pin=None, max_clusters=188) == 128
+    assert (
+        resolve_grid_cap(16, arm=64, config=0, policy=True, pin=None, max_clusters=188)
+        == 188
+    )
+    assert (
+        resolve_grid_cap(32, arm=64, config=0, policy=True, pin=None, max_clusters=188)
+        == 128
+    )
     for bad_limit in (0, -1, True):
         with pytest.raises(ValueError, match="max_clusters must be positive"):
             resolve_grid_cap(16, arm=64, max_clusters=bad_limit)
@@ -2236,9 +2259,46 @@ def test_the_autotuner_races_the_p8_launch_configurations(gpu_layer3, tmp_path) 
         ).item()
         assert cosine >= 0.9999, (config, cosine)
 
-    # The grouped capacity's candidates hold its own contract: the quantized
-    # activation regime's 0.9998 bound.
-    grouped_rows = 17
+    # In the crossover band (direct_tokens < M <= 32), preparation races both
+    # the grouped arm (arm="auto") and the RP2 direct arm (arm="direct").
+    crossover_plan = moe.plan_execution(
+        experts=gpu_layer3.attached,
+        capacity=moe.ExecutionCapacity(
+            max_tokens=17,
+            top_k=_TOP_K,
+            route_num_experts=0,
+            warmup_token_counts=(),
+        ),
+    )
+    crossover_candidates = [
+        config
+        for _, config in crossover_plan.contract.choices(crossover_plan.query, identity)
+    ]
+    expected_crossover = {
+        P8LaunchConfig(arm="auto", grouped_tile_m=tile, mac=mac)
+        for tile in (0, 64)
+        for mac in (0, top)
+    } | {
+        P8LaunchConfig(
+            arm="direct",
+            direct_tile_m=tile,
+            fc1_pipeline_stages=stages,
+            fc1_warps=warps,
+            rp2_stride=192,
+            mac=mac,
+        )
+        for tile in (0, 32)
+        for stages in (2, 3)
+        for warps in (4, 8)
+        for mac in (0, top)
+    }
+    assert set(crossover_candidates) == expected_crossover
+    assert len(crossover_candidates) == 20
+
+    # Above the crossover band (M > 32), the grouped capacity races only the
+    # grouped arm's tiles, and its candidates hold the quantized activation
+    # regime's 0.9998 bound.
+    grouped_rows = 33
     grouped_x, grouped_ids, grouped_weights = (
         tensor.to(device) for tensor in _inputs(3, 0, grouped_rows, torch.device("cpu"))
     )
@@ -2256,8 +2316,9 @@ def test_the_autotuner_races_the_p8_launch_configurations(gpu_layer3, tmp_path) 
         config
         for _, config in grouped_plan.contract.choices(grouped_plan.query, identity)
     ]
-    # A 17-row call lands on the grouped arm, so only that arm's tile races:
-    # the policy (0) against the tile the kernels accept for this row band.
+    # A 33-row call sits above the direct/grouped crossover band, so only the
+    # grouped arm's tile races: the policy (0) against the tile the kernels
+    # accept for this row band.
     assert set(grouped_candidates) == {
         P8LaunchConfig(grouped_tile_m=tile, mac=mac)
         for tile in (0, 64)

@@ -4,7 +4,14 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 
+from b12x._lib.utils.split_k_scoring import (
+    SMALL_M_SPLIT_K_MAX_TOKENS,
+    combined_small_m_split_k_penalty_us,
+    effective_tc_gemv_k64_warps,
+    split_k_needs_memset,
+)
 from b12x.preparation import (
+    DeviceIdentity,
     FrozenMapping,
     Knob,
     ParameterBinding,
@@ -15,6 +22,7 @@ from b12x.preparation._efficiency import (
     AutotuneEffort,
     capture_autotune_effort,
 )
+from b12x.preparation.tuning import scoring_physical_sm_count
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -37,6 +45,9 @@ class WoProjectionQuery:
     sfb_k_replicated: bool = False
     wo_a_tiled: bool = False
     wo_b_tiled: bool = False
+    # WO-B weights and scales are ready before a dependent launch and remain
+    # unchanged until completion. Required for pre-wait A16 TC-GEMV RHS loads.
+    rhs_prefetch_ready: bool = False
     autotune_effort: str = field(default_factory=capture_autotune_effort)
 
     def __post_init__(self) -> None:
@@ -75,6 +86,8 @@ class WoProjectionConfig:
 
 from b12x._lib.dense_gemm.config import (
     PREFILL_128X256_VARIANTS as _WO_PREFILL_128X256_VARIANTS,
+    _is_high_sm_sm120_device,
+    _use_low_sm_dense_tactics,
 )
 
 _WO_DENSE_CANDIDATE_TILES = ((128, 128), (128, 64), (64, 128))
@@ -140,7 +153,6 @@ def _dense_autotune_geometry(query, device):
     from b12x._lib.dense_gemm.config import (
         _PREFILL_128X256_QUANTIZE_C,
         _dense_gemm_policy_for,
-        _use_low_sm_dense_tactics,
     )
     from b12x._lib.dense_gemm.kernel import DenseGemmKernel
     from b12x._lib.dense_gemm.policy import (
@@ -401,6 +413,8 @@ def _validate_query(query, device):
         for value in (query.sfb_k_replicated, query.wo_a_tiled, query.wo_b_tiled)
     ):
         raise TypeError("WO packed-weight contracts must be boolean")
+    if type(query.rhs_prefetch_ready) is not bool:
+        raise TypeError("WO rhs_prefetch_ready must be a boolean")
     if query.wo_a_tiled and (query.groups, query.rank, query.group_width) != (
         4,
         1024,
@@ -727,6 +741,27 @@ def _sm121_plain_a16_default_eligible(query, device) -> bool:
     )
 
 
+def _prefill_128x256_config(a_variant: str, b_variant: str) -> WoProjectionConfig:
+    """Return the unswapped (128, 256, 64) prefill default config for explicit variants."""
+    return WoProjectionConfig(
+        wo_a_mma_tiler_mn=(128, 256),
+        wo_b_mma_tiler_mn=(128, 256),
+        wo_a_tile_k=64,
+        wo_b_tile_k=64,
+        wo_a_swap_ab=False,
+        wo_b_swap_ab=False,
+        wo_a_evict_first=False,
+        wo_b_evict_first=False,
+        wo_a_large_m_unroll=True,
+        wo_b_large_m_unroll=True,
+        wo_a_preserve_raster=True,
+        wo_b_preserve_raster=True,
+        wo_a_prefill_variant=a_variant,
+        wo_b_prefill_variant=b_variant,
+        programmatic_serialization=False,
+    )
+
+
 def _sm121_dense_default_config(query, device, dense_geo):
     """Select SM121 (GB10, 48 SMs, 24 MiB L2) prefill WO defaults."""
     m = query.max_tokens
@@ -748,23 +783,7 @@ def _sm121_dense_default_config(query, device, dense_geo):
         and 64 in dense_geo["a_tile_ks"]
         and 64 in dense_geo["b_tile_ks"]
     ):
-        return WoProjectionConfig(
-            wo_a_mma_tiler_mn=(128, 256),
-            wo_b_mma_tiler_mn=(128, 256),
-            wo_a_tile_k=64,
-            wo_b_tile_k=64,
-            wo_a_swap_ab=False,
-            wo_b_swap_ab=False,
-            wo_a_evict_first=False,
-            wo_b_evict_first=False,
-            wo_a_large_m_unroll=True,
-            wo_b_large_m_unroll=True,
-            wo_a_preserve_raster=True,
-            wo_b_preserve_raster=True,
-            wo_a_prefill_variant="v15_241_dp",
-            wo_b_prefill_variant="v15_241_dp",
-            programmatic_serialization=False,
-        )
+        return _prefill_128x256_config("v15_241_dp", "v15_241_dp")
     a_128_ctas = query.groups * ((m + 127) // 128) * ((query.rank + 127) // 128)
     b_128_ctas = ((m + 127) // 128) * ((query.hidden + 127) // 128)
     if (
@@ -838,28 +857,85 @@ def _default(query, device):
             # <= 64 CTAs and cannot fill 2 CTAs/SM across 48 SMs) hides LPDDR5x latency.
             wo_a_ctas = query.groups * (query.rank // 16)
             k_b = query.groups * query.rank
+            wo_a_split_k = (
+                2
+                if (
+                    query.max_tokens <= 8
+                    and query.group_width >= 4096
+                    and wo_a_ctas <= 192
+                    and (query.group_width // 64) % 2 == 0
+                    and ((query.group_width // 64) // 2) % 16 == 0
+                )
+                else 1
+            )
             wo_b_split_k = 2 if (k_b >= 2048 and (k_b // 64) % 2 == 0) else 1
             return WoProjectionConfig(
                 backend="a16_tc_gemv",
                 decode_tile_n=16,
-                wo_a_split_k=1,
+                wo_a_split_k=wo_a_split_k,
                 wo_b_split_k=wo_b_split_k,
                 wo_a_warps=8 if (query.max_tokens <= 24 or wo_a_ctas <= 64) else 4,
                 wo_b_warps=8 if query.max_tokens <= 8 else 4,
             )
         wo_b_tn = 32 if query.max_tokens >= 25 else 16
-        warps = 8 if query.max_tokens <= 8 else 4
+        if not _is_high_sm_sm120_device(device):
+            warps = 8 if query.max_tokens <= 8 else 4
+            return WoProjectionConfig(
+                backend="a16_tc_gemv",
+                decode_tile_n=wo_b_tn,
+                wo_a_split_k=1,
+                wo_a_warps=warps,
+                wo_b_warps=warps,
+            )
+        wo_a_sk = 1
+        if 25 <= query.max_tokens <= 32:
+            sm_count = _device_sm_count(device)
+            n_blocks = query.groups * ((query.rank + 15) // 16)
+            can_split_k2 = (
+                n_blocks <= min(192, (sm_count // 2) * 2)
+                and (query.group_width // 64) % 2 == 0
+            )
+            if can_split_k2:
+                wo_a_sk = 2
+        wo_b_w = 8 if (query.max_tokens <= 8 or 25 <= query.max_tokens <= 32) else 4
         return WoProjectionConfig(
             backend="a16_tc_gemv",
             decode_tile_n=wo_b_tn,
-            wo_a_split_k=1,
-            wo_a_warps=warps,
-            wo_b_warps=warps,
+            wo_a_split_k=wo_a_sk,
+            wo_a_warps=8,
+            wo_b_warps=wo_b_w,
         )
     dense_geo = _dense_autotune_geometry(query, device)
     if dense_geo is not None:
         if _is_sm121(device):
             return _sm121_dense_default_config(query, device, dense_geo)
+        sm_count = _device_sm_count(device)
+        m = query.max_tokens
+        if (
+            _is_high_sm_sm120_device(device)
+            and not query.dynamic_tokens
+            and m >= 1536
+            and query.group_width >= 4096
+            and query.rank >= 256
+            and query.rank % 32 == 0
+            and query.hidden >= 4096
+            and (128, 256) in dense_geo["a_tiles"]
+            and (128, 256) in dense_geo["b_tiles"]
+            and 64 in dense_geo["a_tile_ks"]
+            and 64 in dense_geo["b_tile_ks"]
+        ):
+            from b12x._lib.dense_gemm._prefill_128x256 import streamk_should_auto_enable
+
+            a_sk = streamk_should_auto_enable(
+                m, query.rank, query.groups, query.group_width, sm_count
+            )
+            b_sk = streamk_should_auto_enable(
+                m, query.hidden, 1, query.groups * query.rank, sm_count
+            )
+            return _prefill_128x256_config(
+                "v15_241_sk" if a_sk else "v15_241_dp",
+                "v15_241_sk" if b_sk else "v15_241_dp",
+            )
         return WoProjectionConfig(
             wo_a_mma_tiler_mn=dense_geo["def_a_tile"],
             wo_b_mma_tiler_mn=dense_geo["def_b_tile"],
@@ -1288,8 +1364,6 @@ def _parameters(query, device):
             (False, True) if dense_geo is not None else (False,)
         ),
     }
-    from b12x._lib.dense_gemm.config import _is_high_sm_sm120_device
-
     eff_preds: list = [prefer_a16, compact_a16_dsmem, compact_dense_search]
     high_sm = _is_high_sm_sm120_device(device)
     if high_sm and dense_geo is not None and query.max_tokens >= 512:
@@ -1335,9 +1409,73 @@ def _parameters(query, device):
     )
 
 
+def _wo_candidate_score_us(
+    query: WoProjectionQuery,
+    device: DeviceIdentity | None,
+    config: WoProjectionConfig,
+    latency_us: float,
+) -> float:
+    """Adjust small-M (M <= 8) split-K latencies for CUDA-graph capture overhead."""
+    latency = float(latency_us)
+    if query.max_tokens > SMALL_M_SPLIT_K_MAX_TOKENS or config.backend != "a16_tc_gemv":
+        return latency
+    physical_sm = getattr(device, "physical_sm_count", None)
+    if physical_sm is None:
+        physical_sm = scoring_physical_sm_count()
+    max_rows = int(query.max_tokens)
+    max_m_tiles = (max_rows + 7) // 8
+    split_k_launches: list[bool] = []
+    wo_a_sk = int(config.wo_a_split_k or 1)
+    if wo_a_sk > 1:
+        wo_a_blocks = query.groups * ((query.rank + 15) // 16)
+        wo_a_warps = effective_tc_gemv_k64_warps(
+            query.group_width, wo_a_sk, int(config.wo_a_warps or 4)
+        )
+        split_k_launches.append(
+            split_k_needs_memset(
+                split_k=wo_a_sk,
+                explicit_dsmem=config.wo_a_dsmem,
+                n_blocks=wo_a_blocks,
+                n_tiles=1,
+                device=device,
+                physical_sm_count=physical_sm,
+                warps=wo_a_warps,
+                max_rows=max_rows,
+                estimated_regs_per_thread=48 + 10 * max_m_tiles,
+            )
+        )
+    wo_b_sk = int(config.wo_b_split_k or 1)
+    if wo_b_sk > 1:
+        tile_n = int(config.decode_tile_n or 16)
+        n_tiles = max(1, tile_n // 16)
+        wo_b_blocks = (query.hidden + tile_n - 1) // tile_n
+        k_b = query.groups * query.rank
+        active_k_b = min(k_b, ((k_b + 63) // 64) * 64)
+        wo_b_warps = effective_tc_gemv_k64_warps(
+            active_k_b, wo_b_sk, int(config.wo_b_warps or 4)
+        )
+        wo_b_regs = (48 + 14 * max_m_tiles) if n_tiles == 1 else (64 + 24 * max_m_tiles)
+        split_k_launches.append(
+            split_k_needs_memset(
+                split_k=wo_b_sk,
+                explicit_dsmem=config.wo_b_dsmem,
+                n_blocks=wo_b_blocks,
+                n_tiles=n_tiles,
+                device=device,
+                physical_sm_count=physical_sm,
+                warps=wo_b_warps,
+                max_rows=max_rows,
+                estimated_regs_per_thread=wo_b_regs,
+            )
+        )
+    if not split_k_launches:
+        return latency
+    return latency + combined_small_m_split_k_penalty_us(latency, split_k_launches)
+
+
 TUNING = TuningContract(
     component_id="gemm.wo_projection",
-    query_schema_version=23,
+    query_schema_version=24,
     config_schema_version=27,
     query_fields=frozenset(WoProjectionQuery.__dataclass_fields__),
     config_fields=frozenset(WoProjectionConfig.__dataclass_fields__),
@@ -1446,9 +1584,10 @@ TUNING = TuningContract(
             binding=ParameterBinding.COMPILE,
         ),
     ),
-    candidate_contract_version=18,
+    candidate_contract_version=19,
     parameters=_parameters,
     materialize=lambda query, device, choice: _decode_wo_config(choice),
+    candidate_score_us=_wo_candidate_score_us,
 )
 
 

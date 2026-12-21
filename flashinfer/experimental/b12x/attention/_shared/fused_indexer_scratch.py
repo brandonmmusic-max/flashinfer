@@ -8,12 +8,15 @@ unrelated ``SourceDependencies`` closures (such as ``compressed_sparse_mla``).
 from __future__ import annotations
 
 # Measured small-row limits. C4 uses top-k 512 with either 64 heads
-# (DeepSeek V4) or 32 heads (GLM-5.3-Flash). Top-k 2048 shapes with 4 or 32
+# (DeepSeek V4) or 32 heads (GLM-5.3-Flash), extending the fused route through
+# 16 rows on SM120 and through 6 rows on 48-SM SM121 (where 7..16 rows lose to
+# paged_tiled from 4K to 128K live tokens). Top-k 2048 shapes with 4 or 32
 # heads extend the fused route through 16 rows on SM120 and through 12 rows on
 # 48-SM SM121, where 13..16 rows drop to 3 CTAs per group and lose to paged_tiled.
 FUSED_MAX_ROWS = 6
 _C4_B12X_FUSED_MAX_ROWS = 16
 _GLM32_FUSED_MAX_ROWS = 16
+_SM121_TOPK512_FUSED_MAX_ROWS = 6
 _SM121_TOPK2048_FUSED_MAX_ROWS = 12
 
 # Cooperative merge state layout (kept in lock-step with fused_indexer.py,
@@ -44,6 +47,8 @@ def fused_indexer_scratch_max_rows(
         and int(num_heads) in {32, 64}
         and compute_capability in {(12, 0), (12, 1)}
     ):
+        if compute_capability == (12, 1):
+            return _SM121_TOPK512_FUSED_MAX_ROWS
         return _C4_B12X_FUSED_MAX_ROWS
     if int(topk) == 2048 and int(num_heads) in {4, 32}:
         if compute_capability == (12, 1):

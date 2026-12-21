@@ -91,6 +91,7 @@ _PREFILL512_H32_WEIGHT_COLS = 32
 _DSA_CONTIGUOUS_PREFILL_THRESHOLD_ENV = "B12X_DSA_CONTIGUOUS_PREFILL_THRESHOLD"
 _DSA_CONTIGUOUS_PREFILL_BLOCK_K_ENV = "B12X_DSA_CONTIGUOUS_PREFILL_BLOCK_K"
 _PREFILL512_MIN_Q_ROWS = 1024
+_SM121_PREFILL512_MIN_Q_ROWS = 384
 _PREFILL512_MIN_K_ROWS = 4096
 _PREFILL512_SUPPORTED_NUM_HEADS = (32, 64)
 _CONTIGUOUS_TMA_DESC_WORDS = 16
@@ -2978,10 +2979,16 @@ def _prefill512_unsupported_reasons(
     valid_q_rows: int,
     k_rows: int,
     num_heads: int,
+    compute_capability: tuple[int, int] | None = None,
 ) -> list[str]:
+    min_q_rows = (
+        _SM121_PREFILL512_MIN_Q_ROWS
+        if compute_capability == (12, 1)
+        else _PREFILL512_MIN_Q_ROWS
+    )
     reasons: list[str] = []
-    if valid_q_rows < _PREFILL512_MIN_Q_ROWS:
-        reasons.append(f"valid_q_rows={valid_q_rows} < {_PREFILL512_MIN_Q_ROWS}")
+    if valid_q_rows < min_q_rows:
+        reasons.append(f"valid_q_rows={valid_q_rows} < {min_q_rows}")
     if k_rows < _PREFILL512_MIN_K_ROWS:
         reasons.append(f"k_rows={k_rows} < {_PREFILL512_MIN_K_ROWS}")
     if num_heads not in _PREFILL512_SUPPORTED_NUM_HEADS:
@@ -2996,11 +3003,14 @@ def resolve_contiguous_prefill_block_k(
     valid_q_rows: int,
     k_rows: int,
     num_heads: int,
+    compute_capability: tuple[int, int] | None = None,
 ) -> int | None:
     """Resolve the contiguous scorer path for the current shape.
 
     Returns None for the decode scorer, 256 for the standard prefill tile, or
-    512 for the larger experimental prefill tile.
+    512 for the larger prefill tile. On 48-SM SM121, 32-head and 64-head
+    prefill shapes reach two full waves at 384 query rows and 4096 keys, so
+    block_k=512 activates from 384 query rows instead of 1024.
     """
 
     valid_q_rows = int(valid_q_rows)
@@ -3021,6 +3031,7 @@ def resolve_contiguous_prefill_block_k(
                 valid_q_rows=valid_q_rows,
                 k_rows=k_rows,
                 num_heads=num_heads,
+                compute_capability=compute_capability,
             )
             else _PREFILL_BLOCK_K
         )
@@ -3031,6 +3042,7 @@ def resolve_contiguous_prefill_block_k(
             valid_q_rows=valid_q_rows,
             k_rows=k_rows,
             num_heads=num_heads,
+            compute_capability=compute_capability,
         )
         if reasons:
             raise ValueError(
@@ -3197,10 +3209,15 @@ def run_contiguous_logits_kernel(
     # BK=512 is deliberately limited to target-ish long-prefill shapes; other
     # shapes keep the validated BK=256 prefill tile.
     if prefill_block_k is None:
+        compute_capability: tuple[int, int] | None = None
+        if q_fp8.device.type == "cuda":
+            props = torch.cuda.get_device_properties(q_fp8.device)
+            compute_capability = (int(props.major), int(props.minor))
         _prefill_block_k = resolve_contiguous_prefill_block_k(
             valid_q_rows=valid_q_rows,
             k_rows=k_rows,
             num_heads=int(q_fp8.shape[1]),
+            compute_capability=compute_capability,
         )
     else:
         _prefill_block_k = int(prefill_block_k)

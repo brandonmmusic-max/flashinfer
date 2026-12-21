@@ -87,6 +87,7 @@ from .kernels.utils import (
 )
 from ..utils import (
     get_device_index,
+    get_device_properties,
     get_device_sm_count,
     get_native_fp4_dtype,
     is_sm100a_supported,
@@ -9675,6 +9676,28 @@ def _cute_dsl_gemm_fp4_runner(
 _B12X_MM_FP4_KERNEL_CACHE: dict[tuple, tuple] = {}
 
 
+def _sm12x_nvfp4_group_m(m: int, n: int, k: int, tile_m: int, l2_bytes: int) -> int:
+    # NVFP4 uses 8 data bytes and one scale byte per 16 elements.
+    # Narrow outputs regressed with some 64-row prefetch tactics.
+    if n < 4096 or not 4096 <= k <= 28672 or l2_bytes <= 0:
+        return 1
+    row_bytes = k * 9 // 16
+    # On GB10 (24 MiB) grouping helps at 3/4 of L2. With 128 MiB of
+    # L2, a 108 MiB input can still benefit from the original order.
+    threshold = l2_bytes * 3 // 4 if l2_bytes == 24 * 1024**2 else l2_bytes
+    if m * row_bytes < threshold:
+        return 1
+
+    # Cap the panel at 15.75 MiB on a 24 MiB GB10. Rounding up to 16 MiB
+    # regressed K=7200 and K=14400. Scale the budget with the device's L2.
+    # Preserve the original order for tails to avoid padding the grid.
+    panel_bytes = l2_bytes * 21 // 32
+    for rows in (4096, 2048, 1024):
+        if rows * row_bytes <= panel_bytes:
+            return rows // tile_m if m % rows == 0 else 1
+    return 1
+
+
 def _b12x_gemm_fp4_runner(
     sm_major: int,
     sm_minor: int,
@@ -9813,7 +9836,20 @@ def _b12x_gemm_fp4_runner(
             sf_n = (n + 127) // 128
             sf_k = (real_k // sf_vec_size + 3) // 4
 
+            group_m = 1
+            if (
+                m >= 4096
+                and (sm_major, sm_minor) in ((12, 0), (12, 1))
+                and use_nvfp4
+                and out_dtype == torch.bfloat16
+                and mma_tiler_mn in ((128, 128), (64, 128), (128, 64), (64, 64))
+                and not swap_ab
+            ):
+                l2_bytes = getattr(get_device_properties(a.device), "L2_cache_size", 0)
+                group_m = _sm12x_nvfp4_group_m(m, n, real_k, mma_tiler_mn[0], l2_bytes)
+
             cache_key = (
+                group_m,
                 sf_vec_size,
                 mma_tiler_mn,
                 cluster_shape_mn,
@@ -9833,6 +9869,7 @@ def _b12x_gemm_fp4_runner(
                 cluster_shape_mn,
                 use_prefetch=use_prefetch,
                 enable_pdl=enable_pdl,
+                group_m=group_m,
                 swap_ab=swap_ab,
             )
 
