@@ -300,6 +300,7 @@ def compile_packed(
                         config.split_k,
                         config.mma_warps or 8,
                         config.tile_n or 16,
+                        rhs_prefetch_ready=query.rhs_prefetch_ready,
                         use_dsmem=config.tc_gemv_dsmem,
                     )
                 return {
@@ -1533,6 +1534,7 @@ def _query_bf16_from_call(
     weight,
     *,
     allow_bf16_atomic_reduction=True,
+    rhs_prefetch_ready=False,
     source_activation="identity",
     swiglu_limit=None,
     round_silu=True,
@@ -1544,6 +1546,9 @@ def _query_bf16_from_call(
 ):
     from ._a16 import MXFP4LinearWeight, _weight_parts
     from ._iq2_xs import IQ2XSLinearWeight
+
+    if type(rhs_prefetch_ready) is not bool:
+        raise TypeError("RHS prefetch readiness must be a boolean")
 
     values, _, global_scale, fp4 = _weight_parts(weight)
     if activation_global_scale is None:
@@ -1604,6 +1609,7 @@ def _query_bf16_from_call(
         workspace_form="owned" if workspace is None else "provided",
         workspace_nbytes=None if workspace is None else workspace.numel(),
         expected_m=expected_m,
+        rhs_prefetch_ready=rhs_prefetch_ready,
     )
 
 
@@ -2330,6 +2336,7 @@ def query_from_call(
         and source.dtype == torch.bfloat16
     ):
         allow_bf16_atomic_reduction = options.pop("allow_bf16_atomic_reduction", True)
+        rhs_prefetch_ready = options.pop("rhs_prefetch_ready", False)
         if options or alpha is not None or out_dtype not in (None, torch.bfloat16):
             raise ValueError("unsupported packed BF16 declaration options")
         return _query_bf16_from_call(
@@ -2340,6 +2347,7 @@ def query_from_call(
             swiglu_limit=swiglu_limit,
             round_silu=round_silu,
             allow_bf16_atomic_reduction=allow_bf16_atomic_reduction,
+            rhs_prefetch_ready=rhs_prefetch_ready,
             activation_global_scale=activation_global_scale,
             out=out,
             workspace=workspace,

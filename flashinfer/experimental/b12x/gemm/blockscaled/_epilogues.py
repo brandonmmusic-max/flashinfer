@@ -526,8 +526,16 @@ def prepare_tc_gemv_rope(
     head_dim: int,
     rope_dim: int = 64,
     flags: torch.Tensor | None = None,
+    rhs_prefetch_ready: bool | None = None,
 ) -> TcGemvRopeRunner | None:
-    """Compile a fused-RoPE MXFP8 TC-GEMV runner if ``plan`` selected ``tc_gemv``."""
+    """Compile a fused-RoPE MXFP8 TC-GEMV runner if ``plan`` selected ``tc_gemv``.
+
+    When ``rhs_prefetch_ready`` is ``None``, inherits ``plan.query.rhs_prefetch_ready``
+    (default ``False``). Set ``rhs_prefetch_ready=True`` only when RHS weights and
+    scales are ready before a dependent launch and remain unchanged until completion.
+    """
+    if rhs_prefetch_ready is not None and type(rhs_prefetch_ready) is not bool:
+        raise TypeError("RHS prefetch readiness must be a boolean or None")
     prepared = getattr(plan, "prepared", None) or getattr(plan, "_prepared", None)
     if prepared is None:
         return None
@@ -547,6 +555,13 @@ def prepare_tc_gemv_rope(
     head_dim, rope_dim = int(head_dim), int(rope_dim)
     if head_dim < 128 or (head_dim & (head_dim - 1)) != 0 or rope_dim != 64:
         return None
+    if rhs_prefetch_ready is None:
+        query_rhs = getattr(query, "rhs_prefetch_ready", False)
+        if type(query_rhs) is not bool:
+            raise TypeError("RHS prefetch readiness must be a boolean")
+        resolved_rhs_prefetch = query_rhs
+    else:
+        resolved_rhs_prefetch = rhs_prefetch_ready
     device = state.device
     if flags is not None and flags.device != device:
         raise ValueError("packed flags must reside on the prepared device")
@@ -561,6 +576,7 @@ def prepare_tc_gemv_rope(
         config.tile_n or 16,
         head_dim=head_dim,
         rope_dim=rope_dim,
+        rhs_prefetch_ready=resolved_rhs_prefetch,
         use_dsmem=config.tc_gemv_dsmem,
     )
     load_programs(runner)

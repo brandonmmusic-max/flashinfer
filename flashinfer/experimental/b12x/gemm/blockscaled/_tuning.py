@@ -70,6 +70,9 @@ class BlockscaledQuery:
     workspace_form: str = "owned"
     workspace_nbytes: int | None = None
     expected_m: int | None = None
+    # The RHS values and scales are ready before a dependent launch and remain
+    # unchanged until this GEMM completes. Required for pre-wait RHS loads.
+    rhs_prefetch_ready: bool = False
     codegen: FrozenMapping | None = None
     autotune_effort: str = field(default_factory=capture_autotune_effort)
 
@@ -304,6 +307,8 @@ def _validate_query(query, device):
         )
     ):
         raise TypeError("packed availability and layout coordinates must be boolean")
+    if type(query.rhs_prefetch_ready) is not bool:
+        raise TypeError("RHS prefetch readiness must be a boolean")
     if query.expected_m is not None and (
         type(query.expected_m) is not int or query.expected_m <= 0
     ):
@@ -2516,7 +2521,7 @@ def _equivalence(query, device, config):
 
 TUNING = TuningContract(
     component_id="gemm.blockscaled_precision",
-    query_schema_version=26,
+    query_schema_version=27,
     config_schema_version=29,
     query_fields=frozenset(BlockscaledQuery.__dataclass_fields__),
     config_fields=frozenset(BlockscaledConfig.__dataclass_fields__),
